@@ -16385,3 +16385,98 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ENROLLMENT COUNT BY COURSE TESTS (#248)
+// ============================================================
+
+#[test]
+fn test_get_enrollment_count_by_course_zero_enrollments() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COUNT-ZERO",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COUNT-ZERO");
+
+    // A freshly approved course has no enrollments yet.
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 0);
+}
+
+#[test]
+fn test_get_enrollment_count_by_course_multiple_students() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COUNT-MULTI",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COUNT-MULTI");
+
+    for _ in 0..3 {
+        let student = funded_student(&env, &token_id);
+        client.enroll(&student, &course_id);
+    }
+
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 3);
+    // The read-only query must agree with the course's own counter.
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 3);
+}
+
+#[test]
+fn test_get_enrollment_count_by_course_re_enrollment_and_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &10u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COUNT-REFUND",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COUNT-REFUND");
+
+    let s1 = funded_student(&env, &token_id);
+    let s2 = funded_student(&env, &token_id);
+    client.enroll(&s1, &course_id);
+    client.enroll(&s2, &course_id);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 2);
+
+    // Refunding one enrollment releases the seat and decrements the count.
+    client.request_refund(&s1, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &s1, &course_id, &true);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 1);
+
+    // Re-enrolling the refunded student restores the count.
+    client.enroll(&s1, &course_id);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 2);
+}
+
+#[test]
+#[should_panic(expected = "course not found")]
+fn test_get_enrollment_count_by_course_unknown_course_panics() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let missing = String::from_str(&env, "COURSE-COUNT-MISSING");
+    client.get_enrollment_count_by_course(&missing);
+}

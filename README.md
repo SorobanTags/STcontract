@@ -59,6 +59,7 @@ This is **Repo 1 of 3** in the SorobanLard project:
 - [Upgrades & Storage Migrations](#upgrades--storage-migrations)
 - [Building](#building)
 - [Deploying to Testnet](#deploying-to-testnet)
+- [Deployment Records](#deployment-records)
 - [Security Considerations](#security-considerations)
 - [Roadmap](#roadmap)
 
@@ -116,6 +117,12 @@ race-freedom argument for `TotalActiveEnrollments`. Per-record TTL renewal
 (and which records can expire after inactivity) is in
 [docs/storage-ttl.md](docs/storage-ttl.md). Before changing any key or stored
 struct, follow [docs/storage-key-checklist.md](docs/storage-key-checklist.md).
+
+The storage key table in [docs/storage-keys.md](docs/storage-keys.md) lists each
+key, its durability tier (instance vs. persistent), and the extension rules
+that apply to it; [docs/storage-ttl.md](docs/storage-ttl.md) documents the TTL
+policy per key, including which records are renewed on read versus write and
+which can expire after prolonged inactivity.
 
 ---
 
@@ -328,6 +335,7 @@ Initialises the contract. Called once by the deployer, immediately after deploym
 | `get_revocation_challenge(caller, certificate_id)` | Revocation challenge status and deadline (see below) |
 | `get_platform_fee(admin)` | `u32` — current default fee % (admin only) |
 | `get_approved_token(token)` | `bool` — true if `token` is in the approved-token set; no auth required |
+| `get_enrollment_count_by_course(course_id)` | `u32` — number of enrollment records for `course_id`; read-only, no auth required |
 
 `get_approved_token(token)` is a read-only query: it takes no caller argument,
 performs no `require_auth()`, and never mutates storage. It returns `true` for
@@ -340,6 +348,23 @@ stellar contract invoke \
   --network testnet \
   -- get_approved_token \
   --token <TOKEN_SAC_ADDRESS>
+```
+
+`get_enrollment_count_by_course(course_id)` is a read-only query for dashboards
+and backend reconciliation: it takes no caller argument, performs no
+`require_auth()`, and never mutates storage. It returns the number of
+enrollment records stored for the course as a `u32` (`0` when the course has no
+enrollments). It does not emit events. It does not panic on an unknown course
+ID — an unknown course simply has a count of `0`; callers that need to
+distinguish "unknown course" from "known course with no enrollments" should
+check `get_course(course_id)` first.
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --network testnet \
+  -- get_enrollment_count_by_course \
+  --course_id "COURSE-TAILORING-001"
 ```
 
 ### Approved-token requirements
@@ -626,6 +651,8 @@ When a release changes a stored struct (`Course`, `Enrollment`, `Certificate`, .
 
 **Required regression tests:** the tests under "UPGRADE STORAGE COMPATIBILITY & MIGRATION" in `src/test.rs` (`test_records_deserialize_unchanged_after_simulated_upgrade` and the migration tests) simulate an upgrade and read back records written before it. They must pass for any change to a `#[contracttype]` struct; extend them with the legacy/new shapes whenever a migration step is added.
 
+The step-by-step timelock procedure — propose, wait for the timelock, upgrade, migrate, and verify — is in [docs/upgrade-runbook.md](docs/upgrade-runbook.md).
+
 ---
 
 ## Building
@@ -738,6 +765,16 @@ stellar contract invoke \
 ```
 
 > **USDC SAC on Testnet:** `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`
+
+### Deployment Records
+
+Record every deployment (network, contract ID, Wasm hash, admin/secondary-admin/treasury addresses, init arguments, and date) in [DEPLOYMENTS.md](DEPLOYMENTS.md). The file contains a template to copy for each new network or redeployment.
+
+---
+
+## Deployment Records
+
+[DEPLOYMENTS.md](DEPLOYMENTS.md) is the canonical record of deployed contract addresses per network. Copy the template entry for each new deployment and fill in the contract ID, Wasm hash, and init parameters.
 
 ---
 

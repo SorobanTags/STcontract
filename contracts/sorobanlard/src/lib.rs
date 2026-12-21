@@ -7298,6 +7298,35 @@ impl SorobanLardContract {
         env.storage().persistent().get(&waitlist_key)
     }
 
+    /// Return the number of enrollments recorded for a course.
+    ///
+    /// This is a read-only query intended for dashboards and indexers. It
+    /// requires no authentication and mutates no state.
+    ///
+    /// The count is read from the course's `total_enrollments` counter, which
+    /// is incremented on every successful enrollment (including waitlist
+    /// promotions) and is never decremented, so it reflects the total number
+    /// of students who have ever enrolled in the course.
+    ///
+    /// # Arguments
+    /// - `course_id` — the course to query
+    ///
+    /// # Returns
+    /// The total number of enrollments for the course (`0` for a course with
+    /// no enrollments yet).
+    ///
+    /// # Events
+    /// None — this function emits no events.
+    ///
+    /// # Panics
+    /// - `"course not found"` — if no course exists with the given `course_id`
+    ///   (including archived courses, which are moved to `ArchivedCourse`).
+    pub fn get_enrollment_count_by_course(env: Env, course_id: String) -> u32 {
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+        course.total_enrollments
+    }
+
     /// Internal helper to promote the first waitlisted student to enrolled status
     /// when capacity opens. Called automatically when a refund or expiry creates space.
     fn promote_from_waitlist(env: &Env, course_id: &String) {

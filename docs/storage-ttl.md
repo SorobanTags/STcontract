@@ -27,6 +27,7 @@ most state-changing methods perform and are not listed below.
 | `DataKey::InstructorTotalEarnings`, `DataKey::InstructorEarnings` | Yes — when earnings are credited | No | **Yes** |
 | `DataKey::InstructorStats` | Yes — via `update_instructor_stats` | No | **Yes** |
 | `DataKey::EnrollmentHistory` | Yes — on re-enroll / history append | No | **Yes** (see README "Lifecycle and storage growth") |
+| `DataKey::CourseEnrollmentCount` | Yes — on enroll (incremented and extended with the enrollment write) | No | **Yes** (only if no new enrollment is recorded) |
 | `DataKey::RefundRequest` | Yes — request/process refund | No | **Yes** |
 | `DataKey::CourseWaitlist` | Yes — join/leave/promote | No | **Yes** |
 | Arbitration case lists (`CourseArbitrationCases`, `StudentArbitrationCases`, `ArbitrationCaseKey`) | Yes — append, escalate, resolve, timeout | No | **Yes** |
