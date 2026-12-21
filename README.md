@@ -57,6 +57,7 @@ This is **Repo 1 of 3** in the SorobanLard project:
 - [Setup & Installation](#setup--installation)
 - [Running Tests](#running-tests)
 - [Upgrades & Storage Migrations](#upgrades--storage-migrations)
+- [Contributor Guide: Contract Tests & Snapshots](#contributor-guide-contract-tests--snapshots)
 - [Building](#building)
 - [Deploying to Testnet](#deploying-to-testnet)
 - [Security Considerations](#security-considerations)
@@ -462,6 +463,12 @@ Returns `true` if the certificate exists, has not been revoked, and has not expi
 
 The backend listens to these events and updates the database, sends notifications, and triggers email confirmations. In particular, `arbitration_resolved` lets the backend notify both the student and the instructor and update the dispute status shown in the UI.
 
+This table is a summary, not an exhaustive list: `lib.rs` emits additional
+events (for example around waitlist promotion, refunds, and risk-fee
+configuration). Treat the `env.events().publish(...)` calls in `lib.rs` as the
+source of truth and update this table whenever an event is added or its payload
+changes.
+
 ---
 
 ## Project Structure
@@ -476,7 +483,11 @@ sorobanlard-contract/
 ├── README.md
 ├── INVARIANTS.md                      ← Invariant test map and detailed audit model
 ├── AUDIT_CHECKLIST.md                 ← Pre-audit security self-review checklist
+├── MAINNET_CHECKLIST.md               ← Pre-launch and post-deploy verification steps
 ├── STATE_MACHINES.md                  ← Documented state transitions
+├── docs/
+│   ├── running-tests.md               ← Test commands and contributor testing guide
+│   └── ...                            ← Storage, deployment, and upgrade docs
 ├── scripts/
 │   ├── check_invariants.sh            ← Invariant documentation / test coverage check
 │   ├── check_readme_api.py            ← README vs lib.rs signature check
@@ -586,31 +597,56 @@ run with:
 cargo test -p sorobanlard
 ```
 
-Expected result: all tests pass (`test result: ok`).
+Expected result: all tests pass (`test result: ok`). The suite has grown well
+past the original 14 tests, so the exact test count and names change with every
+release — do not treat a hard-coded list as the expected output. The command
+above is the source of truth.
 
-See [docs/running-tests.md](docs/running-tests.md) for package-scoped commands, running one test by name, and test-output options.
+See [docs/running-tests.md](docs/running-tests.md) for package-scoped commands,
+running one test by name, and test-output options. For naming conventions,
+snapshot/regression-test expectations, and the invariants every new test must
+cover, see [Contributor Guide: Contract Tests & Snapshots](#contributor-guide-contract-tests--snapshots).
 
-Expected:
-```
-running 14 tests
-test test::test_approve_already_active_course ........... ok
-test test::test_approve_course_success .................. ok
-test test::test_approve_course_unauthorized ............. ok
-test test::test_certificate_requires_completion ......... ok
-test test::test_enroll_duplicate ........................ ok
-test test::test_enroll_pending_course ................... ok
-test test::test_enroll_success_with_payment_split ....... ok
-test test::test_full_lifecycle_enroll_complete_certify .. ok
-test test::test_init_success ............................ ok
-test test::test_is_enrolled_check ....................... ok
-test test::test_multiple_students_same_course ........... ok
-test test::test_pause_and_unpause_course ................ ok
-test test::test_register_course_custom_fee .............. ok
-test test::test_register_course_success ................. ok
-test test::test_register_duplicate_course ............... ok
-test test::test_revoke_certificate ...................... ok
-test test::test_update_platform_fee ...................... ok
-```
+---
+
+## Contributor Guide: Contract Tests & Snapshots
+
+This is a short summary; the full guide lives in
+[docs/running-tests.md](docs/running-tests.md).
+
+### Naming
+
+- `test_<area>_<behaviour>` — e.g. `test_enroll_duplicate`,
+  `test_register_course_custom_fee`. The prefix is always `test_`.
+- Regression tests for a fixed bug or boundary are named after the rule they
+  lock in (`test_enroll_rolls_back_when_second_split_transfer_fails`,
+  `test_issue_certificate_rejects_duplicate_id`), so a failure points straight
+  at the invariant that broke.
+- Upgrade/migration tests live under the
+  `UPGRADE STORAGE COMPATIBILITY & MIGRATION` section of `src/test.rs` and keep
+  the `test_records_deserialize_unchanged_after_simulated_upgrade` /
+  `test_migration_*` naming.
+
+### Snapshots and regression expectations
+
+- There is no external snapshot file format: "snapshots" are the assertions in
+  `src/test.rs` that pin exact stored values (fee splits, `total_earned`,
+  `total_enrollments`, certificate records, event payloads) and the
+  legacy-shape records read back after a simulated upgrade.
+- When a stored `#[contracttype]` struct changes, extend the upgrade tests with
+  the legacy and new shapes in the same change — see
+  [Upgrades & Storage Migrations](#upgrades--storage-migrations).
+- Event assertions must match the payloads in the [Events](#events) table; if
+  you add or change an event in `lib.rs`, update the table and the test
+  together.
+
+### Invariants
+
+Every new test should state which invariant it protects. The authoritative list
+and the test that covers each one is in [INVARIANTS.md](INVARIANTS.md); the
+state transitions are in [STATE_MACHINES.md](STATE_MACHINES.md). Run
+`scripts/check_invariants.sh` after adding or renaming a test so the invariant
+map stays in sync.
 
 ---
 
@@ -749,7 +785,7 @@ stellar contract invoke \
 - **Token assumptions**: Approved tokens must be standard, fee-free, non-rebasing SAC-style tokens. Instructor earnings are a plain stroops counter that only matches the contract's real balance under that assumption. Fee-on-transfer tokens are rejected at enrollment, but withdrawals and refunds trust the token to deliver the full amount. See `add_approved_token` and [INVARIANTS.md](INVARIANTS.md).
 - **Certificate immutability**: Revoked certificates are flagged — not deleted. This preserves the audit trail and prevents a revocation from being hidden.
 - **Admin is a single address**: For production, consider using a multi-sig wallet as the admin address to avoid a single point of failure. Privileged operations need both `admin` and `secondary_admin`, so each role should be a separate multisig. See [docs/admin-key-management.md](docs/admin-key-management.md) for the pattern and init-time rules.
-- **Pre-launch and upgrades**: Review [MAINNET_CHECKLIST.md](MAINNET_CHECKLIST.md) before deploying to mainnet, and rehearse every upgrade with [docs/upgrade-runbook.md](docs/upgrade-runbook.md).
+- **Pre-launch and upgrades**: Review [MAINNET_CHECKLIST.md](MAINNET_CHECKLIST.md) before deploying to mainnet — it includes the post-deploy verification commands to run against the live contract — and rehearse every upgrade with [docs/upgrade-runbook.md](docs/upgrade-runbook.md).
 - **Fee validation**: Platform fee percentage is validated to be ≤ 100 at both `init` and `register_course` time.
 - **Default-fee changes are not retroactive**: `update_default_fee` affects only courses registered afterwards; each course keeps the `platform_fee_percent` it was registered with.
 - **Approved tokens**: Only standard SAC tokens with 7 decimals are accepted by `add_approved_token`; unsupported tokens are rejected without changing the approved-token set. Use the read-only `get_approved_token` query to inspect configuration.
@@ -764,13 +800,13 @@ stellar contract invoke \
 - [x] On-chain certificate issuance and verification
 - [x] Course pause/unpause by instructor or admin
 - [x] Certificate revocation
-- [x] 14+ unit tests
+- [x] Unit, regression, and invariant test suite (see [Running Tests](#running-tests))
 - [ ] Discount codes / coupon system (Soroban-based)
 - [ ] Subscription enrollment model (monthly access)
 - [ ] Instructor revenue withdrawal tracking
 - [ ] Course bundle enrollments (enroll in multiple courses at once)
-- [ ] Contract upgrade mechanism
-- [ ] Mainnet deployment
+- [x] Contract upgrade mechanism
+- [ ] Mainnet deployment (see [MAINNET_CHECKLIST.md](MAINNET_CHECKLIST.md))
 
 ---
 

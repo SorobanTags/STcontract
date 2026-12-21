@@ -33,6 +33,8 @@ and update the backend mapping in the same PR.
 | Insufficient balance / transfer failure during enrollment | Payment could not be completed; no enrollment was created. | `402` `PAYMENT_FAILED` |
 | Enrollment already exists | You are already enrolled in this course. | `409` `ALREADY_ENROLLED` |
 | Enrollment not found | No enrollment record exists for this student and course. | `404` `ENROLLMENT_NOT_FOUND` |
+| `enrollment cooldown active` (student re-enrolling in a course within the configured cooldown window after a refund) | You recently refunded this course and must wait before enrolling again. | `429` `ENROLLMENT_COOLDOWN_ACTIVE` |
+| `course is at max capacity` (enrollment attempted when the course has reached its configured capacity limit) | This course is full and is no longer accepting enrollments. | `409` `COURSE_AT_CAPACITY` |
 | Certificate already issued | A certificate has already been issued for this enrollment. | `409` `CERTIFICATE_EXISTS` |
 | Certificate not found | The requested certificate does not exist. | `404` `CERTIFICATE_NOT_FOUND` |
 | Certificate revoked | This certificate has been revoked and is no longer valid. | `410` `CERTIFICATE_REVOKED` |
@@ -56,6 +58,22 @@ previously approved token remains approved and the rejected token is never
 added. Callers should treat these failures as `400 INVALID_TOKEN` and surface
 the end-user meaning from the table.
 
+## Enrollment cooldown after refund
+
+When a refund is processed for an enrollment, the contract may record a
+cooldown for that student and course. If the student attempts to enroll in the
+same course again before the cooldown window has elapsed, the contract panics
+with `enrollment cooldown active`. No payment is taken and no enrollment is
+created. Callers should treat this as `429 ENROLLMENT_COOLDOWN_ACTIVE` and
+surface the end-user meaning from the table.
+
+## Course capacity
+
+When a course has a configured maximum capacity and that capacity has been
+reached, further enrollment attempts panic with `course is at max capacity`.
+No payment is taken and no enrollment is created. Callers should treat this as
+`409 COURSE_AT_CAPACITY` and surface the end-user meaning from the table.
+
 ## Backend mapping convention
 
 The NestJS API wraps every contract invocation. When the simulated transaction
@@ -71,3 +89,5 @@ mapping in sync.
 - [ ] If this PR changes an API error `code` or status, update the table above.
 - [ ] If this PR changes approved-token validation, update the
       "Approved-token validation" section and its regression tests.
+- [ ] If this PR adds or changes enrollment cooldown or course capacity
+      behavior, update the corresponding sections and their regression tests.

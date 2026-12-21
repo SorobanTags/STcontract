@@ -93,6 +93,17 @@ A `FeeConfig` override of `0` bps is not an explicit free override. The effectiv
 An authorized admin `issue_certificate` call with a missing or mismatched instructor signature is rejected: no `Certificate` record is written and no certificate-issued event is emitted.
 - Enforced in: `issue_certificate`
 - Tests: `test_invariant_inv14_issuance_rejects_bad_instructor_signature`, `test_issue_certificate_missing_instructor_signature_leaves_no_record`
+
+### INV-15 — Post-refund enrollment cooldown is enforced
+When an enrollment cooldown is configured, a student whose enrollment for a course was refunded cannot enroll in that same course again until the cooldown has elapsed. Before the cooldown expires the enrollment is rejected with a documented cooldown error and no payment is taken; at and after the cooldown boundary enrollment succeeds again. With no cooldown configured (the default), refunds impose no delay.
+- Enforced in: `set_enrollment_cooldown`, `validate_enrollment` / `enroll_internal`, `process_refund`
+- Tests: `test_invariant_inv15_refund_cooldown_blocks_re_enroll`, `test_invariant_inv15_refund_cooldown_boundary`
+
+### INV-16 — Reaching max capacity emits an event exactly once
+When an enrollment takes a course to `total_enrollments == max_capacity`, the contract emits a documented capacity-reached event for that course. The event is emitted only on the transition into full capacity, not on enrollments that leave the course below capacity and not on enrollments rejected because the course is already full.
+- Enforced in: `enroll_internal`, `enroll_internal_validated`, `re_enroll`
+- Tests: `test_invariant_inv16_capacity_reached_event_emitted_once`, `test_invariant_inv16_capacity_reached_event_not_emitted_when_full_rejected`
+
 ## Detailed audit model
 
 This is the list of financial and state-machine invariants the SorobanLard
@@ -208,3 +219,12 @@ should become its own GitHub issue.
 | FU-9 | C5 | Test the high-value two-approver flow: the first call leaves `Pending`, the same approver twice panics, and a second distinct approver activates the course. |
 | FU-10 | R4 | Test the `max_certificates` limit and that the `CourseCertificates` index matches `certificates_issued`. |
 | FU-11 | T2 | Add a rebasing-token mock to show the drift between contract balance and `Σ InstructorEarnings`, so the T2 assumption is covered by a test. |
+
+---
+
+## Feature invariants (cooldown and capacity events)
+
+| ID | Invariant | Enforced by | Tests | Status |
+|----|-----------|-------------|-------|--------|
+| N1 | **Post-refund cooldown.** With a cooldown configured, a refunded student cannot re-enroll in the same course until the cooldown has elapsed; the boundary is inclusive of the expiry ledger. | `set_enrollment_cooldown`, `validate_enrollment` / `enroll_internal`, `process_refund` | `test_invariant_inv15_refund_cooldown_blocks_re_enroll`, `test_invariant_inv15_refund_cooldown_boundary` | ✅ |
+| N2 | **Capacity-reached event.** A course reaching `max_capacity` emits the capacity-reached event exactly once, on the enrollment that fills it. | `enroll_internal`, `enroll_internal_validated`, `re_enroll` | `test_invariant_inv16_capacity_reached_event_emitted_once`, `test_invariant_inv16_capacity_reached_event_not_emitted_when_full_rejected` | ✅ |
