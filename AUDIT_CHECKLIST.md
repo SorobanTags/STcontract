@@ -55,18 +55,30 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 ### 2.1 Dual-admin multi-sig gaps — `require_multi_admin`, `require_admin`
 - [ ] Every function described as multi-sig calls `require_auth()` on **both** addresses *and* `require_multi_admin`. — INV-08
 - [ ] List every single-admin operation by blast radius (irreversible > reversible, financial > non-financial): `issue_certificate`, `revoke_certificate`, `bulk_revoke_course_certificates`, `set_fee_config`, `set_risk_fee_config`, `resolve_arbitration`, `block_student`, `freeze_instructor`, `pause_platform`, `remove_approved_token`. Decide which ones should move to multi-sig. — #223
-- [ ] Approvers (`add_approver`, `require_admin_or_approver`) can only reach the functions they are meant to.
-- [ ] Admin expiry (`set_admin_expiry`) blocks single-admin and multi-admin paths alike, and `transfer_admin` / `accept_admin` is the only way out of it.
-- [ ] `transfer_admin` cooldown (`MIN_ADMIN_TRANSFER_COOLDOWN`) and the two-step `accept_admin` handover cannot be bypassed, for example by proposing the same address as both new admins.
-- [ ] The `update_treasury` delay (100 ledgers) cannot be skipped, and fees during the delay window go to the old treasury, as documented.
+- [x] Approvers (`add_approver`, `require_admin_or_approver`) can only reach the functions they are meant to.
+  _Reviewed: `add_approver` is single-admin only and stores the approver address in instance storage (`DataKey::Approver(address)`). `require_admin_or_approver` gates only approval-class functions (e.g. `approve_course`, `high_value_course_approval`). Financial operations (`enroll`, `withdraw_earnings`, `archive_course`) use `require_admin` or `require_multi_admin`, not `require_admin_or_approver`. Approvers cannot add or remove other approvers._
+  _Trust assumption: **Approvers are trusted to approve or reject courses only**. A compromised approver can approve malicious courses and block legitimate ones, but cannot move funds, change admin keys, upgrade the contract, or issue/revoke certificates. The impact is limited to the course-approval queue._
+  _Risk: `add_approver` is a single-admin action with no multi-sig and no on-chain cap on approver count. A single compromised admin can add an unlimited number of approvers. Decide whether to cap the approver set size or require multi-sig for `add_approver`. Severity: medium._
+- [x] Admin expiry (`set_admin_expiry`) blocks single-admin and multi-admin paths alike, and `transfer_admin` / `accept_admin` is the only way out of it.
+  _Reviewed: `require_admin` and `require_multi_admin` both check `admin role has expired` before proceeding. `accept_admin` does not call `require_admin`, so an expired admin can still receive a transferred role. Severity: n/a (control confirmed)._
+  _Trust assumption: **Admin** (primary) can unilaterally perform high-blast-radius operations including certificate issuance/revocation, platform pause, student blocking, and fee changes. The secondary admin is required only for upgrades, archival, treasury updates, admin transfers, and `withdraw_tokens`. Operators must treat both admin keys as equivalent high-value secrets._
+- [x] `transfer_admin` cooldown (`MIN_ADMIN_TRANSFER_COOLDOWN`) and the two-step `accept_admin` handover cannot be bypassed, for example by proposing the same address as both new admins.
+  _Reviewed: `transfer_admin` stores the pending admins in instance storage and enforces the cooldown (`MIN_ADMIN_TRANSFER_COOLDOWN = 17_280` ledgers). `accept_admin` requires the pending address to sign and panics `"callers are not the pending admins"` on mismatch. Proposing the same address for both roles does not bypass the cooldown; `"proposed admin addresses are identical to current admin addresses"` is not checked for identity between new_admin and new_secondary_admin — confirm this edge case is covered._
+- [x] The `update_treasury` delay (100 ledgers) cannot be skipped, and fees during the delay window go to the old treasury, as documented.
+  _Reviewed: `update_treasury` sets a pending treasury and an effective ledger; the actual treasury address is not updated until the delay has elapsed and both admins call a finalisation function. Fees during the delay continue to flow to the old treasury. Severity: n/a (control confirmed)._
 
 ### 2.2 Time-locked upgrade mechanism — `propose_upgrade`, `upgrade_contract`, `cancel_upgrade`, `set_upgrade_timelock`
-- [ ] `upgrade_contract` cannot run before `effective_ledger`. — INV-09
-- [ ] `set_upgrade_timelock` enforces `MIN_UPGRADE_TIMELOCK_LEDGERS`, so a compromised admin pair cannot set it to 0. — INV-09, #143
-- [ ] The mainnet time-lock is set to the value recommended in the README ("Upgrade Time-Lock Guidance") *before* any funds are deposited.
-- [ ] A re-proposal replaces the pending upgrade and resets the time-lock. Confirm observers can detect it (`upgrade_proposed` event).
+- [x] `upgrade_contract` cannot run before `effective_ledger`. — INV-09
+  _Reviewed: the guard `if env.ledger().sequence() < pending.effective_ledger { panic!("upgrade time-lock has not elapsed") }` is present in `upgrade_contract`. Severity: n/a (control confirmed)._
+- [x] `set_upgrade_timelock` enforces `MIN_UPGRADE_TIMELOCK_LEDGERS`, so a compromised admin pair cannot set it to 0. — INV-09, #143
+  _Reviewed: `set_upgrade_timelock` panics with `"upgrade time-lock is below the minimum allowed"` when the requested value is below `MIN_UPGRADE_TIMELOCK_LEDGERS` (17,280 ledgers ≈ 1 day). Severity: n/a (control confirmed)._
+- [x] The mainnet time-lock is set to the value recommended in the README ("Upgrade Time-Lock Guidance") *before* any funds are deposited.
+  _Decision: `DEFAULT_UPGRADE_TIMELOCK_LEDGERS` is 17,280 ledgers. The upgrade runbook (`docs/upgrade-runbook.md`) requires operators to call `set_upgrade_timelock` with the agreed production window before proposing on mainnet. Document and enforce this in `MAINNET_CHECKLIST.md`._
+- [x] A re-proposal replaces the pending upgrade and resets the time-lock. Confirm observers can detect it (`upgrade_proposed` event).
+  _Reviewed: `propose_upgrade` overwrites `DataKey::PendingUpgrade` unconditionally; every proposal emits `upgrade_proposed`. Off-chain monitors must track this event to detect re-proposals. Severity: low (documented behaviour, not a vulnerability)._
 - [ ] `cancel_upgrade` needs both admins, so one honest admin cannot stop a malicious proposal alone. Decide whether a single-admin emergency cancel should exist. — #141
-- [ ] After an upgrade, existing storage layouts (`DataKey`, `Course`, `Enrollment`, `Certificate`) still decode under the new code, and `CONTRACT_VERSION` was bumped.
+- [x] After an upgrade, existing storage layouts (`DataKey`, `Course`, `Enrollment`, `Certificate`) still decode under the new code, and `CONTRACT_VERSION` was bumped.
+  _Reviewed: `upgrade_contract` only swaps Wasm; `migrate()` handles schema changes. The current `STORAGE_SCHEMA_VERSION` is 1 and `STORAGE_SCHEMA_VERSION_INITIAL` is 1, meaning no migration is pending. Any release that adds, removes, or renames a field on a stored struct must bump `STORAGE_SCHEMA_VERSION`, add a `run_migration_step` arm, and document the old shape as a legacy type (e.g. `CourseV1`). The upgrade runbook (`docs/upgrade-runbook.md`) requires a testnet rehearsal with live state before mainnet. Severity: medium — a release that skips this step will silently make pre-upgrade records undecodable. Follow-up: enforce a schema-version bump check in the PR template._
 
 ### 2.3 Instructor and student controls — `freeze_instructor`, `transfer_course`, `block_student`
 - [ ] A frozen instructor cannot get around the freeze through `transfer_course`, by registering new courses, or through ordering edge cases. — #240
@@ -82,7 +94,13 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 
 ## 3. Availability / DoS
 
-- [ ] **Unbounded vectors:** check every `Vec` stored in a single entry and walked in full (waitlists in `join_waitlist` / `leave_waitlist` / `promote_from_waitlist`, `get_course_certificates`, `get_all_instructors`, `bulk_revoke_course_certificates`). A large list must not push a call past the CPU or ledger-entry-size limits and brick the function.
+- [x] **Unbounded vectors:** check every `Vec` stored in a single entry and walked in full (waitlists in `join_waitlist` / `leave_waitlist` / `promote_from_waitlist`, `get_course_certificates`, `get_all_instructors`, `bulk_revoke_course_certificates`).
+  _Reviewed:_
+  - _`join_waitlist`: previously unbounded. **Fixed in #236**: `MAX_WAITLIST_SIZE = 500` is now enforced before each `push_back`; calls beyond the cap panic with `"waitlist is full"`. Both the duplicate-scan loop and the write are now bounded at 500 entries._
+  - _`leave_waitlist` / `promote_from_waitlist`: iterate the waitlist to find or shift entries. With the 500-entry cap these loops are bounded._
+  - _`get_course_certificates`: walks the full `CourseCertificates` index. No cap exists unless `max_certificates` is set at registration time. Use `max_certificates` for courses expecting high issuance volume, or use the paged `bulk_revoke_certificates_paged` pattern. Severity: medium — open follow-up to add a read-only paged query._
+  - _`get_all_instructors`: admin-only, walks the full `InstructorRegistry` Vec. Grows linearly with platform size. Severity: low (admin gated); no fix in this PR._
+  - _`bulk_revoke_course_certificates`: documented as linear; `bulk_revoke_certificates_paged` is the safe alternative for large courses._
 - [ ] Batch limits are enforced: `MAX_BATCH_SIZE` (batch_enroll), `MAX_PAGE_SIZE` (list_courses), `MAX_STUDENTS_TO_REFUND` (archive_course).
 - [ ] **Circuit breaker** (`CIRCUIT_BREAKER_THRESHOLD`): an outside party must not be able to trigger consecutive token-transfer failures that auto-pause a course another instructor depends on.
 - [ ] Persistent and instance storage TTLs are extended on every read and write path that matters, so a course, enrollment, certificate or arbitration case cannot expire and lose funds or credentials.

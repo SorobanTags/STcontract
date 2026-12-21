@@ -754,6 +754,8 @@ stellar contract invoke \
 - **Default-fee changes are not retroactive**: `update_default_fee` affects only courses registered afterwards; each course keeps the `platform_fee_percent` it was registered with.
 - **Approved tokens**: Only standard SAC tokens with 7 decimals are accepted by `add_approved_token`; unsupported tokens are rejected without changing the approved-token set. Use the read-only `get_approved_token` query to inspect configuration.
 - **Certificate ID uniqueness**: `issue_certificate` rejects a `cert_id` that already exists, preserving the original certificate and avoiding duplicate index entries.
+- **Waitlist size cap**: `join_waitlist` enforces a hard limit of 500 entries per course (`MAX_WAITLIST_SIZE`). Calls beyond this limit panic with `"waitlist is full"`. This prevents the waitlist Vec from growing to a size that would push the duplicate-scan loop past the Soroban instruction budget.
+- **Error codes**: Every panic condition the contract raises is documented with its cause and the corresponding API error code in [ERRORS.md](ERRORS.md). The NestJS backend maps these strings to structured HTTP responses; unknown panics fall through to `500 CONTRACT_ERROR`.
 
 ---
 
