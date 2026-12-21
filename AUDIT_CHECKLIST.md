@@ -41,6 +41,7 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 - [ ] Withdrawals never exceed the credited balance, and the balance drops by exactly the amount paid out. — INV-06
 - [ ] Storage is updated before the outgoing token transfer (checks-effects-interactions).
 - [ ] A frozen instructor's ability to withdraw is an explicit, documented decision.
+- [x] **[High]** Fee-on-transfer tokens are rejected for inbound enrollment payments by the balance-delta check, but outbound withdrawals can deliver less than the amount debited. Approve only standard, fee-free SAC-style tokens. — #235
 
 ### 1.6 Refunds — `request_refund`, `process_refund`, `archive_course`
 - [ ] Refunds are debited from the instructor's earnings. Check behaviour when the instructor has already withdrawn (the documented "instructor insolvency" panic).

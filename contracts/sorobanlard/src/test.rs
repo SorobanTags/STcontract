@@ -4387,7 +4387,7 @@ fn test_transfer_admin_rejects_same_new_admin_and_secondary() {
 }
 
 #[test]
-fn test_certificate_expiry_behavior() {
+fn test_invariant_inv13_certificate_expiry_boundary() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
     let student = Address::generate(&env);
@@ -8882,7 +8882,7 @@ fn test_issue_146_rerevocation_after_successful_challenge() {
 // non-default fee, the instructor must pass a non-zero override.
 
 #[test]
-fn test_issue_75_zero_fee_override_inherits_global_default() {
+fn test_invariant_inv11_zero_fee_override_inherits_default() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
@@ -9078,7 +9078,7 @@ fn count_certificate_issued_events(env: &Env, contract_id: &Address) -> u32 {
 }
 
 #[test]
-fn test_issue_83_missing_instructor_signature_rejected() {
+fn test_invariant_inv14_issuance_rejects_bad_instructor_signature() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
@@ -9194,7 +9194,7 @@ fn test_issue_83_mismatched_instructor_signature_rejected() {
 // `verify_certificate` returns false.
 
 #[test]
-fn test_issue_84_challenge_period_boundaries() {
+fn test_invariant_inv12_challenge_period_boundaries() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
@@ -13898,6 +13898,30 @@ mod invariants {
         client.init(
             &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
         );
+    }
+
+    /// INV-15 — archived courses remain readable but cannot accept enrollments.
+    #[test]
+    #[should_panic(expected = "course is not available for enrollment")]
+    fn test_invariant_inv15_archived_courses_accept_no_enrollment() {
+        let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+        let student = Address::generate(&env);
+
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            "COURSE-INV-15",
+            0,
+        );
+        let course_id = String::from_str(&env, "COURSE-INV-15");
+
+        client.pause_course(&admin, &course_id);
+        client.archive_course(&admin, &sec_admin, &course_id, &None);
+        client.enroll(&student, &course_id);
     }
 }
 // NON-STANDARD TOKEN MOCK  (#138, #139)

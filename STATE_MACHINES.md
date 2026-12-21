@@ -144,6 +144,18 @@ current ledger.
 | E11 | Active | Expired | *(ledger time passes)* | — | `course.enrollment_expiry_ledgers` is `Some(n)` and `ledger >= enrolled_at_ledger + n`. | Nothing is written. `has_completed` returns `Some(false)`; `mark_completed` panics with `"enrollment has expired"`. |
 | E12 | Refunded | Active | `enroll` (E1) | Student | The active key was removed, so the "no existing enrollment" check passes. | A new enrollment. The old `RefundRequest` (now `Approved`) stays, so this enrollment **cannot be refunded through `request_refund`**. |
 
+### Waitlist transitions
+
+| # | From | To | Function | Caller | Guards |
+|---|------|----|----------|--------|--------|
+| W1 | *(no waitlist entry)* | Waiting | `join_waitlist` | Student | Course is `Active`, at capacity, and the student is not already enrolled or on the waitlist. |
+| W2 | Waiting | *(no waitlist entry)* | `leave_waitlist` | Student | The student has a waitlist entry. |
+| W3 | Waiting | Active enrollment | `promote_from_waitlist` → `enroll_internal` | Internal | The first waitlisted student is selected after a refund frees capacity. `enroll_internal` still requires the course to be `Active`. |
+
+`promote_from_waitlist` removes the first student from the waitlist before
+calling `enroll_internal`. If the internal enrollment fails, the whole
+invocation reverts, including the waitlist removal.
+
 ### Certificate revocation does not change the enrollment
 
 `revoke_certificate`, `bulk_revoke_course_certificates` and

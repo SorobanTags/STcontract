@@ -93,6 +93,12 @@ A `FeeConfig` override of `0` bps is not an explicit free override. The effectiv
 An authorized admin `issue_certificate` call with a missing or mismatched instructor signature is rejected: no `Certificate` record is written and no certificate-issued event is emitted.
 - Enforced in: `issue_certificate`
 - Tests: `test_invariant_inv14_issuance_rejects_bad_instructor_signature`, `test_issue_certificate_missing_instructor_signature_leaves_no_record`
+
+### INV-15 — Archived courses accept no enrollments
+An archived course cannot accept a new enrollment, even though its record remains readable during the archive cooldown.
+- Enforced in: `validate_enrollment` / `enroll_internal`
+- Tests: `test_invariant_inv15_archived_courses_accept_no_enrollment`
+
 ## Detailed audit model
 
 This is the list of financial and state-machine invariants the SorobanLard

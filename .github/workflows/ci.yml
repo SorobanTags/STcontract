@@ -169,6 +169,23 @@ jobs:
             exit 1
           fi
 
+  testnet-setup:
+    name: Testnet setup command
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify setup-testnet command composition
+        run: |
+          output="$(make -C contracts/sorobanlard -n setup-testnet \
+            STELLAR_ACCOUNT=test-account \
+            ADMIN_ADDRESS=GADMIN \
+            SECONDARY_ADMIN_ADDRESS=GSECONDARY \
+            TREASURY_ADDRESS=GTREASURY)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -q 'stellar contract deploy'
+          printf '%s\n' "$output" | grep -q 'stellar contract invoke'
+          printf '%s\n' "$output" | grep -q -- '-- init'
+
   audit:
     name: Dependency Audit
     runs-on: ubuntu-latest

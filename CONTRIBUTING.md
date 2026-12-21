@@ -111,7 +111,22 @@ make build
 
 # Build an optimized wasm artifact
 make optimize
+
+# Deploy and initialize a testnet contract with one command
+STELLAR_ACCOUNT=my-account \
+ADMIN_ADDRESS=<ADMIN_ADDRESS> \
+SECONDARY_ADMIN_ADDRESS=<SECONDARY_ADMIN_ADDRESS> \
+TREASURY_ADDRESS=<TREASURY_ADDRESS> \
+make setup-testnet
 ```
+
+`setup-testnet` deploys the optimized wasm, captures the resulting contract ID,
+and calls `init` with the supplied addresses. `STELLAR_ACCOUNT` must be the
+source identity authorized by `ADMIN_ADDRESS`. The remaining init values
+default to `20` percent fee, 50 courses per instructor, a 17,280-ledger refund
+window, and a 17,280-ledger revocation challenge period. Override them with
+`DEFAULT_FEE_PCT`, `MAX_COURSES_PER_INSTRUCTOR`, `REFUND_WINDOW_LEDGERS`, or
+`REVOCATION_CHALLENGE_PERIOD`.
 
 ## Submitting changes
 
