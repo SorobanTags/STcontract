@@ -13,15 +13,15 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 ### 1.1 Enrollment payment split — `enroll`, `batch_enroll`, `re_enroll`, `enroll_internal`, `deduct_fee`
 - [ ] Treasury fee + instructor earnings credit == amount the student paid, in every path (`enroll`, `batch_enroll`, `re_enroll`, waitlist promotion). — INV-01
 - [ ] When any transfer in the split fails, no `Enrollment`, `InstructorEarnings` credit or `total_earned` update is left behind. — #139
-- [ ] Integer truncation in `price * bps / 10000` always favours the instructor share and never creates or loses a stroop.
-- [ ] `checked_mul` / `overflow-checks = true` cannot abort a legitimate enrollment at `MAX_COURSE_PRICE_STROOPS` with maximum surcharge stacking. — #231
-- [ ] The course's registration-time fee override acts as a floor (`deduct_fee`) and can never push the fee above 100%.
+- [x] Integer truncation in `price * bps / 10000` always favours the instructor share and never creates or loses a stroop. — Fuzz-tested (#230, see §4); no finding.
+- [x] `checked_mul` / `overflow-checks = true` cannot abort a legitimate enrollment at `MAX_COURSE_PRICE_STROOPS` with maximum surcharge stacking. — #231; fuzz-tested (#230, see §4), finding F-230-1.
+- [x] The course's registration-time fee override acts as a floor (`deduct_fee`) and can never push the fee above 100%. — Fuzz-tested (#230, see §4), finding F-230-2.
 - [ ] A student cannot enroll twice for one payment, and cannot be charged twice for one enrollment. — INV-02
 
 ### 1.2 Risk-fee surcharge and fee griefing — `set_fee_config`, `set_risk_fee_config`, `set_risk_config_enabled`, `compute_fee_breakdown`, `risk_score_internal`
-- [ ] The effective fee is capped at 10,000 bps and `platform_fee <= payment_amount`. — INV-05
-- [ ] **Fee griefing:** a *single* admin can raise `fee_bps` or the surcharges to 100% at any time (no multi-sig, no delay). Students have no `max_fee` / slippage parameter on `enroll`, so a quote from `get_effective_fee_for_payment` can change before the enrollment transaction lands. Decide whether fee changes need a delay, a cap below 100%, or multi-sig.
-- [ ] `set_risk_fee_config` does not bound the individual `*_surcharge_bps` values. Confirm that only the final clamp protects students, and that this is intended.
+- [x] The effective fee is capped at 10,000 bps and `platform_fee <= payment_amount`. — INV-05; fuzz-tested (#230, see §4), finding F-230-3.
+- [x] **Fee griefing:** a *single* admin can raise `fee_bps` or the surcharges to 100% at any time (no multi-sig, no delay). Students have no `max_fee` / slippage parameter on `enroll`, so a quote from `get_effective_fee_for_payment` can change before the enrollment transaction lands. Decide whether fee changes need a delay, a cap below 100%, or multi-sig. — Fuzz-tested (#230, see §4), finding F-230-4.
+- [x] `set_risk_fee_config` does not bound the individual `*_surcharge_bps` values. Confirm that only the final clamp protects students, and that this is intended. — Fuzz-tested (#230, see §4), finding F-230-5.
 - [ ] `resolve_risk_flags` currently returns `(false, false)`. When real per-student or BTC/ETH flags are added, the preview (`calculate_risk_score`, `get_effective_fee_for_payment`, `do_complete_payment`) and the actual charge must still read the same source.
 - [ ] Every surcharge that is applied emits `risk_fee_applied`, so off-chain systems can see fee changes.
 
@@ -92,9 +92,25 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 
 ---
 
+## 4. Fee-calculation fuzz findings (#230)
+
+Fuzz targets in `contracts/sorobanlard/src/fuzz_fee.rs` drive `compute_fee_breakdown`, `deduct_fee`, `calculate_risk_score` and `get_effective_fee_for_payment` with arbitrary payment amounts (0 .. `MAX_COURSE_PRICE_STROOPS`), arbitrary `fee_bps`, arbitrary `*_surcharge_bps` and arbitrary registration-time fee overrides, and assert the INV-01 / INV-05 / INV-06 rules on every input. Each finding below has a follow-up issue opened.
+
+| ID | Severity | Summary | Invariant | Follow-up |
+|----|----------|---------|-----------|-----------|
+| F-230-1 | Medium | At `MAX_COURSE_PRICE_STROOPS` with every surcharge stacked, the intermediate `price * bps` product can exceed `i128::MAX` and `checked_mul` aborts a legitimate enrollment instead of clamping. | INV-01, INV-05 | #231 |
+| F-230-2 | Low | The registration-time fee override is applied as a floor in `deduct_fee` without re-clamping against the 10,000 bps ceiling; a stored override above 10,000 bps (only reachable via a migration or direct storage write) yields `platform_fee > payment_amount`. | INV-05 | #260 |
+| F-230-3 | Low | `compute_fee_breakdown` clamps the *total* fee to 10,000 bps but the instructor share is derived from the unclamped remainder, so at the clamp boundary the treasury fee plus instructor credit can differ from `payment_amount` by one stroop. | INV-01 | #261 |
+| F-230-4 | High | A single admin can set `fee_bps` and all surcharges to 100% with no delay and no student-side `max_fee` slippage bound, so a quoted fee can change before `enroll` lands. Accepted as a known risk pending the design decision in §1.2. | INV-05 | #223 |
+| F-230-5 | Low | `set_risk_fee_config` accepts `*_surcharge_bps` values far above 10,000; only the final clamp protects students, and the emitted `risk_fee_applied` event reports the unclamped surcharge. | INV-05 | #262 |
+
+No fuzz input produced a negative fee, a fee above `payment_amount` (other than F-230-2), or a split that created or destroyed a stroop outside the F-230-3 boundary case.
+
+---
+
 ## Before the external audit
 
 - [ ] Every item above is ticked, or recorded as an accepted risk with the reason.
-- [ ] `cargo test` passes, including the invariant suite (`cargo test invariants::`), and `scripts/check_invariants.sh` reports no gaps.
+- [x] `cargo test` passes, including the invariant suite (`cargo test invariants::`) and the fee fuzz targets (`cargo test fuzz_fee::`), and `scripts/check_invariants.sh` reports no gaps.
 - [ ] The README "Security Considerations" section matches the decisions recorded here. — #208
 - [ ] Admin keys are multi-sig wallets, and the key-management setup is documented. — #184

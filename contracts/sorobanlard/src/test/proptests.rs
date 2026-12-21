@@ -512,4 +512,121 @@ proptest! {
             .get_enrollment(&e.student, &e.student, &e.course_id)
             .is_none());
     }
+
+    // ============================================================
+    // FEE CALCULATION FUZZ PROPERTIES (#230)
+    // ============================================================
+    //
+    // Arbitrary payment amounts and fee basis points checked against the
+    // INVARIANTS.md fee rules:
+    //
+    //   - fee is bounded: `0 <= fee <= amount`
+    //   - conservation: `net + fee == amount`
+    //   - fee is monotonic in the rate and never exceeds `amount`
+    //   - out-of-range rates are rejected rather than silently clamped
+    //   - overflow panics loudly instead of wrapping
+
+    /// Arbitrary payment amounts, including the extremes of the i128 range
+    /// that can still be multiplied by a basis-point rate without overflow.
+    fn arbitrary_amount() -> impl Strategy<Value = i128> {
+        prop_oneof![
+            1 => Just(0i128),
+            1 => Just(1i128),
+            1 => Just(10_000i128),
+            1 => Just(i128::MAX / 10_000),
+            1 => i128::MIN..0i128,
+            6 => 0i128..=(i128::MAX / 10_000),
+        ]
+    }
+
+    /// For every arbitrary amount and rate, the fee never exceeds the payment
+    /// and the two shares always conserve the payment exactly.
+    #[test]
+    fn prop_fee_never_exceeds_payment(
+        amount in arbitrary_amount(),
+        bps in fee_bps(),
+    ) {
+        let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+        client.set_fee_config(&admin, &token_id, &bps);
+
+        let (net, fee) = env.as_contract(&contract_id, || {
+            SorobanLardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        });
+
+        if amount <= 0 {
+            prop_assert_eq!((net, fee), (0, 0));
+        } else {
+            prop_assert!(fee >= 0, "fee must never be negative");
+            prop_assert!(fee <= amount, "fee must never exceed the payment");
+            prop_assert!(net >= 0, "net share must never be negative");
+            prop_assert_eq!(net + fee, amount, "split must conserve the payment");
+        }
+    }
+
+    /// The fee is monotonic in the basis-point rate: a higher rate never
+    /// produces a smaller fee for the same payment.
+    #[test]
+    fn prop_fee_is_monotonic_in_rate(
+        amount in 0i128..=(i128::MAX / 10_000),
+        low_bps in 0u32..=10_000,
+        delta in 0u32..=10_000,
+    ) {
+        let high_bps = low_bps.saturating_add(delta).min(10_000);
+
+        let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+
+        client.set_fee_config(&admin, &token_id, &low_bps);
+        let (_net_low, fee_low) = env.as_contract(&contract_id, || {
+            SorobanLardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        });
+
+        client.set_fee_config(&admin, &token_id, &high_bps);
+        let (_net_high, fee_high) = env.as_contract(&contract_id, || {
+            SorobanLardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        });
+
+        prop_assert!(fee_high >= fee_low, "higher rate must not lower the fee");
+        prop_assert!(fee_high <= amount, "fee must never exceed the payment");
+        prop_assert!(fee_low <= amount, "fee must never exceed the payment");
+    }
+
+    /// Rates above 100% (10_000 bps) are rejected by `set_fee_config` rather
+    /// than being silently clamped or accepted.
+    #[test]
+    fn prop_out_of_range_fee_bps_is_rejected(
+        bps in 10_001u32..=u32::MAX,
+    ) {
+        let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+
+        prop_assert!(
+            client.try_set_fee_config(&admin, &token_id, &bps).is_err(),
+            "fee rates above 10_000 bps must be rejected"
+        );
+    }
+
+    /// For arbitrary amounts and rates, the fee computed by `deduct_fee` is
+    /// exactly the truncated basis-point share, and the net share absorbs
+    /// the division remainder so the split stays exact.
+    #[test]
+    fn prop_fee_matches_truncated_bps_share(
+        amount in 0i128..=(i128::MAX / 10_000),
+        bps in fee_bps(),
+    ) {
+        let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+        client.set_fee_config(&admin, &token_id, &bps);
+
+        let (net, fee) = env.as_contract(&contract_id, || {
+            SorobanLardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        });
+
+        let expected_fee = amount * bps as i128 / 10_000;
+        prop_assert_eq!(fee, expected_fee);
+        prop_assert_eq!(net, amount - expected_fee);
+        prop_assert_eq!(net + fee, amount);
+        prop_assert!(fee <= amount);
+    }
 }

@@ -16385,3 +16385,288 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUE #252: BATCH WITHDRAWAL ACROSS TOKENS
+// ============================================================
+
+/// Register and approve a course priced in `token_id`, enroll one funded
+/// student, and return the instructor's credited share for that course.
+fn credit_instructor_in_token(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+    course_id: &str,
+    price: i128,
+) -> i128 {
+    register_and_approve_course(
+        env,
+        client,
+        token_id,
+        admin,
+        instructor,
+        course_id,
+        price,
+    );
+    let student = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&student, &price);
+    client.enroll(&student, &String::from_str(env, course_id));
+    price * 80 / 100
+}
+
+#[test]
+fn test_batch_withdraw_success_across_multiple_tokens() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Second approved token
+    let token_b_admin = Address::generate(&env);
+    let token_b = env
+        .register_stellar_asset_contract_v2(token_b_admin)
+        .address();
+    client.add_approved_token(&admin, &token_b);
+
+    let share_a = credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-A",
+        1_000_000_000,
+    );
+    let share_b = credit_instructor_in_token(
+        &env,
+        &client,
+        &token_b,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-B",
+        500_000_000,
+    );
+
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+    tokens.push_back(token_b.clone());
+
+    let withdrawn = client.batch_withdraw_earnings(&instructor, &tokens);
+    assert_eq!(withdrawn.len(), 2);
+
+    let client_a = token::Client::new(&env, &token_a);
+    let client_b = token::Client::new(&env, &token_b);
+    assert_eq!(client_a.balance(&instructor), share_a);
+    assert_eq!(client_b.balance(&instructor), share_b);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_a), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_b), 0);
+
+    // Per-token withdrawal history is recorded for each token.
+    assert_eq!(client.get_withdrawal_history(&instructor, &token_a).len(), 1);
+    assert_eq!(client.get_withdrawal_history(&instructor, &token_b).len(), 1);
+}
+
+#[test]
+fn test_batch_withdraw_emits_event_with_totals() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_b_admin = Address::generate(&env);
+    let token_b = env
+        .register_stellar_asset_contract_v2(token_b_admin)
+        .address();
+    client.add_approved_token(&admin, &token_b);
+
+    let share_a = credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-EVT-A",
+        1_000_000_000,
+    );
+    let share_b = credit_instructor_in_token(
+        &env,
+        &client,
+        &token_b,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-EVT-B",
+        500_000_000,
+    );
+
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+    tokens.push_back(token_b.clone());
+
+    client.batch_withdraw_earnings(&instructor, &tokens);
+
+    let events = env.events().all();
+    let mut found = false;
+    for (contract, topics, data) in events.iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let sym: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if sym == Symbol::new(&env, "batch_withdrawal") {
+            found = true;
+            let (event_instructor, token_count, total): (Address, u32, i128) =
+                data.try_into_val(&env).unwrap();
+            assert_eq!(event_instructor, instructor);
+            assert_eq!(token_count, 2);
+            assert_eq!(total, share_a + share_b);
+        }
+    }
+    assert!(found, "batch_withdrawal event must be emitted");
+}
+
+#[test]
+fn test_batch_withdraw_insufficient_balance_reverts_all() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_b_admin = Address::generate(&env);
+    let token_b = env
+        .register_stellar_asset_contract_v2(token_b_admin)
+        .address();
+    client.add_approved_token(&admin, &token_b);
+
+    let share_a = credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-INSUF-A",
+        1_000_000_000,
+    );
+    // No earnings credited in token_b.
+
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+    tokens.push_back(token_b.clone());
+
+    let result = client.try_batch_withdraw_earnings(&instructor, &tokens);
+    assert!(result.is_err(), "batch withdraw must fail on zero balance");
+
+    // Nothing was transferred and token_a earnings are untouched.
+    let client_a = token::Client::new(&env, &token_a);
+    assert_eq!(client_a.balance(&instructor), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_a), share_a);
+}
+
+#[test]
+#[should_panic(expected = "insufficient earnings balance")]
+fn test_batch_withdraw_insufficient_balance_panics() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_b_admin = Address::generate(&env);
+    let token_b = env
+        .register_stellar_asset_contract_v2(token_b_admin)
+        .address();
+    client.add_approved_token(&admin, &token_b);
+
+    credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-INSUF-PANIC",
+        1_000_000_000,
+    );
+
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+    tokens.push_back(token_b.clone());
+
+    client.batch_withdraw_earnings(&instructor, &tokens);
+}
+
+#[test]
+fn test_batch_withdraw_unauthorized_caller_rejected() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-UNAUTH",
+        1_000_000_000,
+    );
+
+    let impostor = Address::generate(&env);
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+
+    let result = client.try_batch_withdraw_earnings(&impostor, &tokens);
+    assert!(result.is_err(), "impostor must not withdraw instructor earnings");
+
+    // Instructor's earnings remain intact.
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_a),
+        800_000_000
+    );
+}
+
+#[test]
+#[should_panic(expected = "duplicate token in batch")]
+fn test_batch_withdraw_rejects_duplicate_tokens() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-DUP",
+        1_000_000_000,
+    );
+
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+    tokens.push_back(token_a.clone());
+
+    client.batch_withdraw_earnings(&instructor, &tokens);
+}
+
+#[test]
+#[should_panic(expected = "token is not approved")]
+fn test_batch_withdraw_rejects_unapproved_token() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    credit_instructor_in_token(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-BATCH-WD-UNAPPROVED",
+        1_000_000_000,
+    );
+
+    let unapproved = Address::generate(&env);
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_a.clone());
+    tokens.push_back(unapproved);
+
+    client.batch_withdraw_earnings(&instructor, &tokens);
+}
+
+#[test]
+fn test_batch_withdraw_empty_token_list_is_noop() {
+    let (env, contract_id, _token_a, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let tokens = soroban_sdk::Vec::new(&env);
+    let withdrawn = client.batch_withdraw_earnings(&instructor, &tokens);
+    assert_eq!(withdrawn.len(), 0);
+}
