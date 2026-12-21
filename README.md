@@ -322,6 +322,7 @@ Initialises the contract. Called once by the deployer, immediately after deploym
 | `get_course(course_id)` | Full `Course` struct |
 | `get_enrollment(caller, student, course_id)` | Full `Enrollment` struct (student or admin only) |
 | `get_certificate(caller, certificate_id)` | Full `Certificate` struct (student, instructor, or admin only) |
+| `get_certificate_by_student_and_course(caller, student, course_id)` | `Option<Certificate>` — certificate issued to `student` for `course_id`, or `None` (student, instructor, or admin only) |
 | `is_enrolled(student, course_id)` | `bool` |
 | `has_completed(student, course_id)` | `bool` |
 | `verify_certificate(certificate_id)` | `bool` — true if exists and not revoked |
