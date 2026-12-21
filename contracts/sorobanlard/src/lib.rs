@@ -4362,6 +4362,117 @@ impl SorobanLardContract {
         );
     }
 
+    /// Withdraw an instructor's earnings across several approved tokens in a
+    /// single call.
+    ///
+    /// Each entry of `withdrawals` is a `(token, amount)` pair. The instructor
+    /// must sign the invocation; the tokens are transferred from the contract
+    /// to `instructor` and the matching `DataKey::InstructorEarnings` counters
+    /// are debited by the withdrawn amounts.
+    ///
+    /// # Arguments
+    /// - `instructor`  — instructor address (must sign); also the recipient
+    /// - `withdrawals` — list of `(token, amount)` pairs to withdraw
+    ///
+    /// # Events
+    /// Emits a single `batch_withdrawal` event whose topic is
+    /// `(Symbol("batch_withdrawal"), instructor)` and whose payload is
+    /// `(instructor, total_tokens, total_withdrawn)`.
+    ///
+    /// # Errors
+    /// Panics when:
+    /// - `withdrawals` is empty ("batch_withdraw: withdrawals cannot be empty")
+    /// - any `amount <= 0` ("batch_withdraw: amount must be greater than zero")
+    /// - the same token appears more than once ("batch_withdraw: duplicate token")
+    /// - a token is not on the approved-token list
+    ///   ("batch_withdraw: token is not approved")
+    /// - the instructor's earnings for a token are insufficient
+    ///   ("batch_withdraw: insufficient earnings")
+    ///
+    /// All validation happens before any transfer, and the whole invocation
+    /// reverts atomically if any transfer fails, so a partially applied batch
+    /// withdrawal is never observable.
+    pub fn batch_withdraw_earnings(
+        env: Env,
+        instructor: Address,
+        withdrawals: Vec<(Address, i128)>,
+    ) {
+        instructor.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if withdrawals.is_empty() {
+            panic!("batch_withdraw: withdrawals cannot be empty");
+        }
+
+        // First pass: validate every entry before touching any state or token.
+        let mut total_withdrawn: i128 = 0;
+        for i in 0..withdrawals.len() {
+            let (token, amount) = withdrawals.get(i).unwrap();
+
+            if amount <= 0 {
+                panic!("batch_withdraw: amount must be greater than zero");
+            }
+
+            if !env
+                .storage()
+                .instance()
+                .get::<DataKey, bool>(&DataKey::ApprovedToken(token.clone()))
+                .unwrap_or(false)
+            {
+                panic!("batch_withdraw: token is not approved");
+            }
+
+            // Reject duplicate tokens so the same earnings counter is never
+            // debited twice within one batch.
+            for j in 0..i {
+                let (prev_token, _) = withdrawals.get(j).unwrap();
+                if prev_token == token {
+                    panic!("batch_withdraw: duplicate token");
+                }
+            }
+
+            let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
+            let current: i128 = env
+                .storage()
+                .persistent()
+                .get(&earnings_key)
+                .unwrap_or(0);
+            if current < amount {
+                panic!("batch_withdraw: insufficient earnings");
+            }
+
+            total_withdrawn = total_withdrawn
+                .checked_add(amount)
+                .unwrap_or_else(|| panic!("batch_withdraw: total amount overflow"));
+        }
+
+        // Second pass: debit earnings and transfer tokens.
+        for i in 0..withdrawals.len() {
+            let (token, amount) = withdrawals.get(i).unwrap();
+            let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
+            let current: i128 = env
+                .storage()
+                .persistent()
+                .get(&earnings_key)
+                .unwrap_or(0);
+
+            env.storage()
+                .persistent()
+                .set(&earnings_key, &(current - amount));
+            Self::extend_persistent_ttl(&env, &earnings_key);
+
+            let token_client = token::Client::new(&env, &token);
+            token_client.transfer(&env.current_contract_address(), &instructor, &amount);
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "batch_withdrawal"), instructor.clone()),
+            (instructor, withdrawals.len(), total_withdrawn),
+        );
+    }
+
     /// Emergency sweep of contract-held tokens to a destination address.
     ///
     /// # Arguments
