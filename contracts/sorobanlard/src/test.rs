@@ -16385,3 +16385,299 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// INVARIANT TESTS — TOTAL TOKEN BALANCE VS OWED EARNINGS (#231)
+// ============================================================
+
+/// #231 — the contract's token balance must never be less than the sum of
+/// unwithdrawn instructor earnings and open arbitration escrow.
+///
+/// This helper asserts the invariant for a single token and returns the
+/// computed (owed, actual) pair so callers can make extra assertions.
+fn assert_token_solvency(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    contract_id: &Address,
+    token_id: &Address,
+    instructors: &[Address],
+) -> (i128, i128) {
+    let token_client = token::Client::new(env, token_id);
+    let actual = token_client.balance(contract_id);
+
+    let mut owed: i128 = 0;
+    for instructor in instructors {
+        owed += client.get_instructor_earnings(instructor, token_id);
+    }
+    owed += client.get_arbitration_pool_balance(token_id);
+
+    assert!(
+        actual >= owed,
+        "INV-12 violated: contract balance {} < owed earnings + escrow {}",
+        actual,
+        owed
+    );
+    (owed, actual)
+}
+
+/// INV-12 — the invariant holds across a full sequence of enrollments,
+/// withdrawals, refunds, arbitration escalations/resolutions and archival
+/// refunds.
+#[test]
+fn test_invariant_inv12_contract_balance_covers_owed_earnings_and_escrow() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let price: i128 = 1_000_000_000;
+    let arbitration_fee: i128 = 5_000_000;
+    client.set_arbitration_fee_config(&admin, &arbitration_fee);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-INV12-SEQ",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-INV12-SEQ");
+
+    let instructors = [instructor.clone()];
+
+    // Step 1: first enrollment credits pull-based earnings.
+    let student_a = mint_and_enroll_student(&env, &client, &token_id, "COURSE-INV12-SEQ");
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 2: second enrollment.
+    let student_b = mint_and_enroll_student(&env, &client, &token_id, "COURSE-INV12-SEQ");
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 3: partial withdrawal of instructor earnings.
+    let earned = client.get_instructor_earnings(&instructor, &token_id);
+    assert!(earned > 0);
+    client.withdraw_earnings(&instructor, &token_id, &(earned / 2));
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 4: arbitration escalation moves a fee into escrow.
+    client.escalate_to_arbitration(&student_a, &course_id);
+    assert_eq!(client.get_arbitration_pool_balance(&token_id), arbitration_fee);
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 5: resolve the arbitration in the student's favour (escrow refunded).
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(
+        &admin,
+        &sec_admin,
+        &student_a,
+        &course_id,
+        &true,
+        &String::from_str(&env, "STUDENT_WON"),
+    );
+    assert_eq!(client.get_arbitration_pool_balance(&token_id), 0);
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 6: a second escalation, resolved for the instructor.
+    client.escalate_to_arbitration(&student_b, &course_id);
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(
+        &admin,
+        &sec_admin,
+        &student_b,
+        &course_id,
+        &false,
+        &String::from_str(&env, "INSTRUCTOR_WON"),
+    );
+    assert_eq!(client.get_arbitration_pool_balance(&token_id), 0);
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 7: refund path — request and approve a refund for a fresh student.
+    let student_c = mint_and_enroll_student(&env, &client, &token_id, "COURSE-INV12-SEQ");
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+    client.request_refund(&student_c, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student_c, &course_id, &true);
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 8: archival refund path — pause and archive the course.
+    client.pause_course(&admin, &course_id);
+    let mut refund_list = soroban_sdk::Vec::new(&env);
+    refund_list.push_back(student_b.clone());
+    client.archive_course(&admin, &sec_admin, &course_id, &Some(refund_list));
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Step 9: withdraw everything that remains owed.
+    let remaining = client.get_instructor_earnings(&instructor, &token_id);
+    if remaining > 0 {
+        client.withdraw_earnings(&instructor, &token_id, &remaining);
+    }
+    let (owed, actual) = assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+    assert_eq!(owed, 0, "all earnings must be withdrawn at the end");
+    assert!(actual >= 0);
+    assert_eq!(token_client.balance(&contract_id), actual);
+}
+
+/// INV-12 edge case — a zero-price (free) course never creates owed earnings
+/// and therefore never violates the invariant.
+#[test]
+fn test_invariant_inv12_free_course_keeps_balance_covered() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-INV12-FREE",
+        0,
+    );
+    let course_id = String::from_str(&env, "COURSE-INV12-FREE");
+
+    let student = Address::generate(&env);
+    client.enroll(&student, &course_id);
+
+    let instructors = [instructor.clone()];
+    let (owed, actual) = assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+    assert_eq!(owed, 0, "a free course must not create owed earnings");
+    assert_eq!(actual, 0, "a free course must not move tokens into the contract");
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+}
+
+/// INV-12 edge case — multiple approved tokens are tracked independently: the
+/// balance of each token must cover only the earnings and escrow denominated
+/// in that same token.
+#[test]
+fn test_invariant_inv12_multiple_tokens_tracked_independently() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Register a second approved token.
+    let token_admin_b = Address::generate(&env);
+    let token_id_b = env
+        .register_stellar_asset_contract_v2(token_admin_b)
+        .address();
+    client.add_approved_token(&admin, &token_id_b);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-INV12-TOK-A",
+        1_000_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id_b,
+        &admin,
+        &instructor,
+        "COURSE-INV12-TOK-B",
+        2_000_000_000,
+    );
+
+    let student_a = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student_a, &100_000_000_000);
+    client.enroll(&student_a, &String::from_str(&env, "COURSE-INV12-TOK-A"));
+
+    let student_b = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id_b).mint(&student_b, &100_000_000_000);
+    client.enroll(&student_b, &String::from_str(&env, "COURSE-INV12-TOK-B"));
+
+    let instructors = [instructor.clone()];
+    let (owed_a, actual_a) =
+        assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+    let (owed_b, actual_b) =
+        assert_token_solvency(&env, &client, &contract_id, &token_id_b, &instructors);
+
+    assert!(owed_a > 0, "token A must have owed earnings");
+    assert!(owed_b > 0, "token B must have owed earnings");
+    assert!(actual_a >= owed_a);
+    assert!(actual_b >= owed_b);
+
+    // Withdrawing token A earnings must not affect token B's coverage.
+    client.withdraw_earnings(&instructor, &token_id, &owed_a);
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+    let (owed_b_after, actual_b_after) =
+        assert_token_solvency(&env, &client, &contract_id, &token_id_b, &instructors);
+    assert_eq!(owed_b_after, owed_b, "token B earnings must be untouched");
+    assert!(actual_b_after >= owed_b_after);
+}
+
+/// INV-12 negative case — the invariant helper must panic when the contract
+/// balance is drained below the owed earnings. This simulates an unsolicited
+/// balance drain / accounting bug via direct state manipulation.
+#[test]
+#[should_panic(expected = "INV-12 violated")]
+fn test_invariant_inv12_panics_when_balance_drained_below_owed() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-INV12-DRAIN",
+        1_000_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-INV12-DRAIN");
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id);
+
+    let instructors = [instructor.clone()];
+    // Sanity: the invariant holds before the simulated drain.
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+
+    // Simulate an unsolicited drain: move the contract's entire balance out
+    // without touching the recorded instructor earnings.
+    let token_client = token::Client::new(&env, &token_id);
+    let contract_balance = token_client.balance(&contract_id);
+    assert!(contract_balance > 0);
+    let drain_to = Address::generate(&env);
+    env.as_contract(&contract_id, || {
+        token_client.transfer(&contract_id, &drain_to, &contract_balance);
+    });
+
+    // The helper must now panic: balance (0) < owed earnings.
+    assert_token_solvency(&env, &client, &contract_id, &token_id, &instructors);
+}
+
+/// INV-12 negative case — an instructor's earnings must never exceed the
+/// contract's balance, and a withdrawal larger than the recorded earnings is
+/// rejected (insolvency panic path).
+#[test]
+#[should_panic]
+fn test_invariant_inv12_over_withdrawal_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-INV12-OVERWD",
+        1_000_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-INV12-OVERWD");
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id);
+
+    let earned = client.get_instructor_earnings(&instructor, &token_id);
+    assert!(earned > 0);
+
+    // Attempting to withdraw more than is owed must not succeed.
+    client.withdraw_earnings(&instructor, &token_id, &(earned + 1));
+}

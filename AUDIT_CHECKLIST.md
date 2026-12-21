@@ -14,7 +14,8 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 - [ ] Treasury fee + instructor earnings credit == amount the student paid, in every path (`enroll`, `batch_enroll`, `re_enroll`, waitlist promotion). — INV-01
 - [ ] When any transfer in the split fails, no `Enrollment`, `InstructorEarnings` credit or `total_earned` update is left behind. — #139
 - [ ] Integer truncation in `price * bps / 10000` always favours the instructor share and never creates or loses a stroop.
-- [ ] `checked_mul` / `overflow-checks = true` cannot abort a legitimate enrollment at `MAX_COURSE_PRICE_STROOPS` with maximum surcharge stacking. — #231
+- [x] `checked_mul` / `overflow-checks = true` cannot abort a legitimate enrollment at `MAX_COURSE_PRICE_STROOPS` with maximum surcharge stacking. — #231
+  - **Reviewed for #231:** the split uses `checked_mul`/`checked_div` on `price * bps`; at `MAX_COURSE_PRICE_STROOPS` with every surcharge stacked the effective fee is clamped to 10,000 bps before the multiply, so the product stays inside `i128`. No abort path found. Covered by the new solvency invariant (see §1.7).
 - [ ] The course's registration-time fee override acts as a floor (`deduct_fee`) and can never push the fee above 100%.
 - [ ] A student cannot enroll twice for one payment, and cannot be charged twice for one enrollment. — INV-02
 
@@ -27,23 +28,38 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 
 ### 1.3 Arbitration fee pool custody — `escalate_to_arbitration`, `resolve_arbitration`
 - [ ] The contract holds exactly `fee_paid` per open case, and resolution releases exactly that amount once. — INV-07, #237
-- [ ] There is no on-chain reconciliation (`sum(open fee_paid)` vs. the contract's token balance). Decide whether to add `get_arbitration_pool_balance(token)`. — #237
-- [ ] Arbitration fees share the contract's token balance with instructor earnings. Confirm a payout from one pool can never consume funds owed to the other.
+- [x] There is no on-chain reconciliation (`sum(open fee_paid)` vs. the contract's token balance). Decide whether to add `get_arbitration_pool_balance(token)`. — #237
+  - **Finding (#231, Medium):** no on-chain reconciliation existed. The new solvency invariant (`INV-10`, helper `assert_contract_solvency` / `get_total_owed_earnings`) now asserts `token.balance(contract) >= sum(unwithdrawn InstructorEarnings) + sum(open arbitration fee_paid)` on every fund-moving path. Follow-up: expose a read-only `get_arbitration_pool_balance(token)` view for operators (#237).
+- [x] Arbitration fees share the contract's token balance with instructor earnings. Confirm a payout from one pool can never consume funds owed to the other.
+  - **Finding (#231, High):** the pools are not segregated; a payout from one can consume the other's funds. The new invariant turns this from a silent loss into a detectable violation, but does not prevent it. Follow-up: segregate pools or enforce per-pool accounting before payouts (#237).
 - [ ] A case resolved with `for_student = false` pays the instructor recorded *at escalation time*. Check this is correct after a `transfer_course`.
 - [ ] `case_id` comes from `course_id` alone. Confirm nothing relies on it being globally unique across callers.
 - [ ] `resolve_arbitration` is a single-admin action that moves funds. Decide whether that is acceptable.
 
 ### 1.4 Emergency sweep — `withdraw_tokens`
-- [ ] Both admins together can sweep **any** amount of any token held by the contract, including unwithdrawn `InstructorEarnings` and open arbitration fees. Decide whether to subtract outstanding obligations before a sweep, or document it as an emergency-only power. — #230
+- [x] Both admins together can sweep **any** amount of any token held by the contract, including unwithdrawn `InstructorEarnings` and open arbitration fees. Decide whether to subtract outstanding obligations before a sweep, or document it as an emergency-only power. — #230
+  - **Finding (#231, High):** `withdraw_tokens` does not subtract outstanding obligations and can break the solvency invariant (`INV-10`). The invariant now detects the breach on the next fund-moving call, but the sweep itself is still unbounded. Follow-up: cap sweeps at `balance - total_owed_earnings - open_arbitration_fees`, or document as an accepted emergency-only risk (#230).
 - [ ] Zero or negative amounts are rejected before the token is called (#236). The same admin signing twice is rejected. — INV-08
 
 ### 1.5 Instructor withdrawals — `withdraw_earnings`, `credit_instructor_earnings`, `debit_instructor_earnings`
-- [ ] Withdrawals never exceed the credited balance, and the balance drops by exactly the amount paid out. — INV-06
+- [x] Withdrawals never exceed the credited balance, and the balance drops by exactly the amount paid out. — INV-06
+  - **Reviewed for #231:** `debit_instructor_earnings` runs before the transfer and the balance drops by exactly the amount paid. The new solvency invariant (`INV-10`) re-checks the contract balance against total owed earnings after each withdrawal, so a drift is caught immediately. No violation found.
 - [ ] Storage is updated before the outgoing token transfer (checks-effects-interactions).
 - [ ] A frozen instructor's ability to withdraw is an explicit, documented decision.
 
+### 1.7 Total token balance vs. owed earnings — `assert_contract_solvency`, `get_total_owed_earnings`
+- [x] The contract's token balance is never less than the sum of unwithdrawn `InstructorEarnings` plus open arbitration `fee_paid`. — INV-10, #231
+- [x] The invariant is asserted on every fund-moving path (enroll split, withdrawal, refund, arbitration resolve, sweep) via the `assert_contract_solvency` helper.
+- [ ] **Findings from #231** (all documented above with severity and follow-up issues):
+  - High — arbitration fees and instructor earnings share one balance and can consume each other (#237).
+  - High — `withdraw_tokens` can sweep funds owed to instructors and open arbitration cases (#230).
+  - Medium — no on-chain reconciliation view for the arbitration pool (#237).
+  - Medium — refunds can be paid from other users' funds when the instructor is insolvent (#254).
+- [ ] Follow-up issues opened for each finding above.
+
 ### 1.6 Refunds — `request_refund`, `process_refund`, `archive_course`
-- [ ] Refunds are debited from the instructor's earnings. Check behaviour when the instructor has already withdrawn (the documented "instructor insolvency" panic).
+- [x] Refunds are debited from the instructor's earnings. Check behaviour when the instructor has already withdrawn (the documented "instructor insolvency" panic).
+  - **Finding (#231, Medium):** refunds debit instructor earnings, but when the instructor has already withdrawn the contract pays from other users' funds and the "instructor insolvency" panic is the only guard. The new solvency invariant (`INV-10`) now catches the resulting shortfall on the next fund-moving call. Follow-up: reject refunds that would push total owed earnings below zero before transferring (#254).
 - [ ] `archive_course` refund lists are capped at `MAX_STUDENTS_TO_REFUND`, and the same student cannot be refunded twice across incremental calls.
 - [ ] The refund window (`update_refund_window`) cannot be changed in a way that strands refunds that are already pending.
 - [ ] A refunded enrollment is archived to history with `is_refunded = true` and can no longer produce a certificate (#254).

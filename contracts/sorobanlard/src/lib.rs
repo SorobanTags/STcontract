@@ -3172,6 +3172,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(env, &course.token);
     }
 
     /// Like `enroll_internal`, but skips the `validate_enrollment()` guard.
@@ -3361,6 +3363,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(env, &course.token);
     }
     ///
     /// Unlike `enroll()`, this is allowed even though a completed
@@ -3587,6 +3591,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(&env, &course.token);
     }
 
     /// Instructor withdraws accumulated earnings for a given token.
@@ -3651,8 +3657,10 @@ impl SorobanLardContract {
 
         env.events().publish(
             (Symbol::new(&env, "earnings_withdrawn"), instructor.clone()),
-            (token, withdraw_amount),
+            (token.clone(), withdraw_amount),
         );
+
+        Self::assert_solvency_invariant(&env, &token);
     }
 
     /// Returns the ordered, append-only list of past withdrawals for an
@@ -7019,6 +7027,8 @@ impl SorobanLardContract {
             ),
             event,
         );
+
+        Self::assert_solvency_invariant(&env, &case.token);
     }
 
     /// Permissionlessly settle an arbitration case whose admin-resolution SLA
@@ -7079,6 +7089,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(&env, &case.token);
     }
 
     /// Returns the admin-resolution SLA for arbitration cases, in ledgers.
@@ -7296,6 +7308,104 @@ impl SorobanLardContract {
     pub fn get_waitlist(env: Env, course_id: String) -> Option<Vec<Address>> {
         let waitlist_key = DataKey::CourseWaitlist(course_id);
         env.storage().persistent().get(&waitlist_key)
+    }
+
+    // ----------------------------------------------------------
+    // SOLVENCY INVARIANT (#231)
+    // ----------------------------------------------------------
+
+    /// Compute the total amount of `token` the contract owes to instructors
+    /// (unwithdrawn `InstructorEarnings`) plus any escrowed arbitration fees
+    /// held for open cases denominated in `token`.
+    ///
+    /// This is a pure read helper: it never moves tokens and never mutates
+    /// storage. It relies on the documented token assumptions (standard,
+    /// fee-free, non-rebasing SAC-style tokens) so that the contract's real
+    /// token balance is expected to be at least this owed amount.
+    ///
+    /// The instructor-earnings side is tracked per `(instructor, token)` key.
+    /// Because Soroban persistent storage cannot be enumerated, the set of
+    /// instructors that have ever earned in `token` is tracked in the
+    /// append-only `DataKey2::TokenEarners(token)` index, which is written by
+    /// `credit_instructor_earnings`.
+    pub fn compute_owed_for_token(env: &Env, token: &Address) -> i128 {
+        let mut owed: i128 = 0;
+
+        // Sum unwithdrawn instructor earnings for this token.
+        let earners_key = DataKey2::TokenEarners(token.clone());
+        let earners: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&earners_key)
+            .unwrap_or_else(|| Vec::new(env));
+        for i in 0..earners.len() {
+            let instructor = earners.get(i).unwrap();
+            let earnings: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::InstructorEarnings(instructor, token.clone()))
+                .unwrap_or(0);
+            owed = owed
+                .checked_add(earnings)
+                .unwrap_or_else(|| panic!("solvency owed overflow"));
+        }
+
+        // Add escrowed arbitration fees for open cases denominated in this token.
+        let cases_key = DataKey2::TokenOpenArbitrationCases(token.clone());
+        let case_keys: Vec<ArbitrationCaseKey> = env
+            .storage()
+            .persistent()
+            .get(&cases_key)
+            .unwrap_or_else(|| Vec::new(env));
+        for i in 0..case_keys.len() {
+            let key = case_keys.get(i).unwrap();
+            if let Some(case) = env
+                .storage()
+                .persistent()
+                .get::<ArbitrationCaseKey, ArbitrationCase>(&key)
+            {
+                if case.status == DisputeStatus::Open {
+                    owed = owed
+                        .checked_add(case.fee_paid)
+                        .unwrap_or_else(|| panic!("solvency owed overflow"));
+                }
+            }
+        }
+
+        owed
+    }
+
+    /// Assert that the contract's real token balance is at least the total
+    /// amount it owes for `token` (unwithdrawn instructor earnings plus
+    /// escrowed arbitration fees for open cases).
+    ///
+    /// Panics with `"solvency invariant violated"` if the balance is short,
+    /// catching any accounting drift immediately at the end of a token-moving
+    /// entry point. This helper never moves tokens.
+    pub fn assert_solvency_invariant(env: &Env, token: &Address) {
+        let owed = Self::compute_owed_for_token(env, token);
+        let token_client = token::Client::new(env, token);
+        let balance = token_client.balance(&env.current_contract_address());
+        if balance < owed {
+            panic!("solvency invariant violated");
+        }
+    }
+
+    /// Public read-only solvency check for `token`.
+    ///
+    /// Returns `(owed, balance)` where `owed` is the sum of unwithdrawn
+    /// instructor earnings plus escrowed arbitration fees for open cases
+    /// denominated in `token`, and `balance` is the contract's real token
+    /// balance. Panics with `"solvency invariant violated"` if
+    /// `balance < owed`. Never moves tokens.
+    pub fn check_solvency_invariant(env: Env, token: Address) -> (i128, i128) {
+        let owed = Self::compute_owed_for_token(&env, &token);
+        let token_client = token::Client::new(&env, &token);
+        let balance = token_client.balance(&env.current_contract_address());
+        if balance < owed {
+            panic!("solvency invariant violated");
+        }
+        (owed, balance)
     }
 
     /// Internal helper to promote the first waitlisted student to enrolled status

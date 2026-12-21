@@ -331,20 +331,6 @@ proptest! {
         over_by in 1i128..=i128::MAX / 2,
         negative in i128::MIN..0i128,
     ) {
-        let e = enroll_with(pric
-    }
-
-    /// `withdraw_earnings()` moves exactly the requested amount (or the full
-    /// balance for `amount = 0`), never leaves a negative balance, and
-    /// rejects over-withdrawals and negative amounts.
-    #[test]
-    fn prop_withdraw_earnings_conserves_value(
-        price in course_price(),
-        token_fee in fee_bps(),
-        withdraw_permille in 0u32..=1_000,
-        over_by in 1i128..=i128::MAX / 2,
-        negative in i128::MIN..0i128,
-    ) {
         let e = enroll_with(price, token_fee, 0);
         let client = SorobanLardContractClient::new(&e.env, &e.contract_id);
         let token_client = token::Client::new(&e.env, &e.token_id);
@@ -484,7 +470,6 @@ proptest! {
             enrollment_zero.instructor_amount
         );
     }
-    }
 
     /// An approved refund returns exactly what was paid: the student is made
     /// whole, the treasury and contract return to zero, and no instructor
@@ -512,4 +497,110 @@ proptest! {
             .get_enrollment(&e.student, &e.student, &e.course_id)
             .is_none());
     }
+
+    /// Issue #231: the contract's token balance must never be less than the
+    /// sum of all unwithdrawn instructor earnings and any escrowed funds.
+    /// This is checked after every step of a randomly generated sequence of
+    /// token-moving operations.
+    #[test]
+    fn prop_solvency_invariant_holds_across_operation_sequences(
+        price in course_price(),
+        token_fee in fee_bps(),
+        course_fee_pct in 0u32..=100,
+        ops in prop::collection::vec(any::<u8>(), 1..=12),
+    ) {
+        let e = enroll_with(price, token_fee, course_fee_pct);
+        let client = SorobanLardContractClient::new(&e.env, &e.contract_id);
+        let token_client = token::Client::new(&e.env, &e.token_id);
+
+        // The invariant must already hold right after enrollment.
+        assert_solvency(&e.env, &e.contract_id, &e.token_id, &e.instructor);
+
+        for op in ops {
+            match op % 6 {
+                // withdraw_earnings: withdraw a fraction of what is owed.
+                0 => {
+                    let earned = client.get_instructor_earnings(&e.instructor, &e.token_id);
+                    let amount = if earned > 0 {
+                        earned * (op as i128 % 101) / 100
+                    } else {
+                        0
+                    };
+                    let _ = client.try_withdraw_earnings(&e.instructor, &e.token_id, &amount);
+                }
+                // enroll: re-enroll the same student (may fail if already enrolled).
+                1 => {
+                    if price > 0 {
+                        token::StellarAssetClient::new(&e.env, &e.token_id)
+                            .mint(&e.student, &price);
+                    }
+                    let _ = client.try_enroll(&e.student, &e.course_id);
+                }
+                // request_refund + process_refund (approved).
+                2 => {
+                    let _ = client.try_request_refund(&e.student, &e.course_id);
+                    e.env.mock_all_auths_allowing_non_root_auth();
+                    let _ = client.try_process_refund(
+                        &e.admin,
+                        &e.student,
+                        &e.course_id,
+                        &true,
+                    );
+                }
+                // request_refund + process_refund (rejected).
+                3 => {
+                    let _ = client.try_request_refund(&e.student, &e.course_id);
+                    e.env.mock_all_auths_allowing_non_root_auth();
+                    let _ = client.try_process_refund(
+                        &e.admin,
+                        &e.student,
+                        &e.course_id,
+                        &false,
+                    );
+                }
+                // escalate_to_arbitration.
+                4 => {
+                    let _ = client.try_escalate_to_arbitration(&e.student, &e.course_id);
+                }
+                // resolve_arbitration (approve refund) and archive_course.
+                _ => {
+                    let _ = client.try_escalate_to_arbitration(&e.student, &e.course_id);
+                    e.env.mock_all_auths_allowing_non_root_auth();
+                    let _ = client.try_resolve_arbitration(
+                        &e.admin,
+                        &e.student,
+                        &e.course_id,
+                        &true,
+                    );
+                    let _ = client.try_archive_course(&e.admin, &e.course_id);
+                }
+            }
+
+            assert_solvency(&e.env, &e.contract_id, &e.token_id, &e.instructor);
+        }
+    }
+}
+
+/// Asserts the #231 solvency invariant: the contract's token balance is at
+/// least the sum of unwithdrawn instructor earnings plus any escrowed funds.
+fn assert_solvency(
+    env: &Env,
+    contract_id: &Address,
+    token_id: &Address,
+    instructor: &Address,
+) {
+    let client = SorobanLardContractClient::new(env, contract_id);
+    let token_client = token::Client::new(env, token_id);
+
+    let contract_balance = token_client.balance(contract_id);
+    let owed_earnings = client.get_instructor_earnings(instructor, token_id);
+    let escrow = client.get_total_escrow_balance(token_id);
+
+    assert!(
+        contract_balance >= owed_earnings + escrow,
+        "solvency invariant violated: contract balance {} < owed earnings {} + escrow {}",
+        contract_balance,
+        owed_earnings,
+        escrow
+    );
 }
