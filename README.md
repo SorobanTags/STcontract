@@ -50,6 +50,7 @@ This is **Repo 1 of 3** in the SorobanLard project:
 - [Data Structures](#data-structures)
 - [Contract Functions](#contract-functions)
 - [Revenue Split Logic](#revenue-split-logic)
+- [Worked Example: Fee Split and Risk Fee](#worked-example-fee-split-and-risk-fee)
 - [Certificate Verification](#certificate-verification)
 - [Events](#events)
 - [Project Structure](#project-structure)
@@ -404,6 +405,15 @@ The platform fee percentage can be:
 
 **Zero per-course fee semantics:** a `platform_fee_pct` of `0` passed to `register_course` is **not** an explicit "free" override — it means *inherit the global default fee*. Only a non-zero per-course value is treated as an explicit per-course fee. To make a course genuinely free, set `price = 0` (the enrollment then splits a zero amount); do not rely on a `0` fee override. This rule is locked by the registration and enrollment regression tests (`test_register_course_custom_fee` and the zero-fee enrollment tests).
 
+### Worked Example: Fee Split and Risk Fee
+
+The full numeric walkthrough — platform fee, instructor share, rounding, and
+the risk-fee surcharge — lives in
+[docs/fee-split-worked-example.md](docs/fee-split-worked-example.md). It works
+through a single sample enrollment end to end, including the stroop-level
+arithmetic and the risk-fee cases (disabled, enabled, and capped), and is kept
+in sync with the fee computation in `contracts/sorobanlard/src/lib.rs`.
+
 ### Approved tokens
 
 `add_approved_token` / `remove_approved_token` control which tokens may be
@@ -441,6 +451,11 @@ Returns `true` if the certificate exists, has not been revoked, and has not expi
 
 ## Events
 
+The table below is a summary. The authoritative event schema for indexers —
+every topic, every data field, its type, and its ordering — is in
+[docs/event-schema.md](docs/event-schema.md), which is kept in sync with the
+`env.events().publish(...)` calls in `contracts/sorobanlard/src/lib.rs`.
+
 | Event name | Payload | When |
 |---|---|---|
 | `course_registered` | `course_id` | Instructor registers a course |
@@ -462,6 +477,9 @@ Returns `true` if the certificate exists, has not been revoked, and has not expi
 
 The backend listens to these events and updates the database, sends notifications, and triggers email confirmations. In particular, `arbitration_resolved` lets the backend notify both the student and the instructor and update the dispute status shown in the UI.
 
+For indexer implementation details — topic layout, data tuple ordering, and
+decoding notes — see [docs/event-schema.md](docs/event-schema.md).
+
 ---
 
 ## Project Structure
@@ -477,6 +495,10 @@ sorobanlard-contract/
 ├── INVARIANTS.md                      ← Invariant test map and detailed audit model
 ├── AUDIT_CHECKLIST.md                 ← Pre-audit security self-review checklist
 ├── STATE_MACHINES.md                  ← Documented state transitions
+├── docs/
+│   ├── fee-split-worked-example.md    ← End-to-end fee split + risk fee numbers
+│   ├── event-schema.md                ← Event topics and data fields for indexers
+│   └── ...                            ← Storage, TTL, deployment, and runbook docs
 ├── scripts/
 │   ├── check_invariants.sh            ← Invariant documentation / test coverage check
 │   ├── check_readme_api.py            ← README vs lib.rs signature check
@@ -769,7 +791,7 @@ stellar contract invoke \
 - [ ] Subscription enrollment model (monthly access)
 - [ ] Instructor revenue withdrawal tracking
 - [ ] Course bundle enrollments (enroll in multiple courses at once)
-- [ ] Contract upgrade mechanism
+- [x] Contract upgrade mechanism
 - [ ] Mainnet deployment
 
 ---
@@ -833,6 +855,12 @@ MIT
 
 <!-- handsoff-issue-218 -->
 - #218: Events table in README is missing ~10 events emitted by lib.rs
+
+<!-- handsoff-issue-241 -->
+- #241: Docs: Add a worked example of the fee split and risk fee
+
+<!-- handsoff-issue-242 -->
+- #242: Docs: Document the event schema for indexers
 
 <!-- handsoff-issue-219 -->
 - #219: Data Structures section in README omits most Course/Enrollment/Certificate fields
