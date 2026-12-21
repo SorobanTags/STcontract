@@ -955,6 +955,11 @@ impl SorobanLardContract {
     const MAX_CATEGORIES: u32 = 10;
     /// Maximum length of a category name in characters (#165)
     const MAX_CATEGORY_LEN: u32 = 64;
+    /// Maximum number of students that may queue on a single course waitlist
+    /// at any one time. Caps the unbounded Vec walked in `join_waitlist`
+    /// and `leave_waitlist` so a full waitlist cannot push those calls past
+    /// the Soroban instruction budget. (#236)
+    pub(crate) const MAX_WAITLIST_SIZE: u32 = 500;
     /// Ledgers an arbitration case may remain `Open` before the arbitration
     /// fee can be permissionlessly refunded to the escalating party. This is
     /// the admin-resolution SLA: after this many ledgers of inactivity the
@@ -7226,6 +7231,10 @@ impl SorobanLardContract {
             if waitlist.get(i).unwrap() == student {
                 panic!("already on waitlist");
             }
+        }
+
+        if waitlist.len() >= Self::MAX_WAITLIST_SIZE {
+            panic!("waitlist is full");
         }
 
         waitlist.push_back(student.clone());
