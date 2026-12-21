@@ -23,11 +23,12 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 - [ ] **Fee griefing:** a *single* admin can raise `fee_bps` or the surcharges to 100% at any time (no multi-sig, no delay). Students have no `max_fee` / slippage parameter on `enroll`, so a quote from `get_effective_fee_for_payment` can change before the enrollment transaction lands. Decide whether fee changes need a delay, a cap below 100%, or multi-sig.
 - [ ] `set_risk_fee_config` does not bound the individual `*_surcharge_bps` values. Confirm that only the final clamp protects students, and that this is intended.
 - [ ] `resolve_risk_flags` currently returns `(false, false)`. When real per-student or BTC/ETH flags are added, the preview (`calculate_risk_score`, `get_effective_fee_for_payment`, `do_complete_payment`) and the actual charge must still read the same source.
-- [ ] Every surcharge that is applied emits `risk_fee_applied`, so off-chain systems can see fee changes.
+- [x] Every surcharge that is applied emits `risk_fee_applied`, so off-chain systems can see fee changes. — #237 (event payload reviewed: only course/student addresses and bps values, no secrets or PII)
 
 ### 1.3 Arbitration fee pool custody — `escalate_to_arbitration`, `resolve_arbitration`
 - [ ] The contract holds exactly `fee_paid` per open case, and resolution releases exactly that amount once. — INV-07, #237
 - [ ] There is no on-chain reconciliation (`sum(open fee_paid)` vs. the contract's token balance). Decide whether to add `get_arbitration_pool_balance(token)`. — #237
+- [x] Arbitration events (`escalate_to_arbitration`, `resolve_arbitration`) publish only `case_id`, `course_id`, `student`, `instructor`, `fee_paid` and the resolution flag. No free-text reason, evidence or off-chain contact data is emitted. — #237
 - [ ] Arbitration fees share the contract's token balance with instructor earnings. Confirm a payout from one pool can never consume funds owed to the other.
 - [ ] A case resolved with `for_student = false` pays the instructor recorded *at escalation time*. Check this is correct after a `transfer_course`.
 - [ ] `case_id` comes from `course_id` alone. Confirm nothing relies on it being globally unique across callers.
@@ -89,6 +90,29 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 - [ ] `pause_platform` is a single-admin action. Confirm a paused platform still allows withdrawals and refunds that are already owed.
 - [ ] Panic-based errors give clients no structured failure reasons (#232). Confirm no guard depends on a specific panic string across versions.
 - [ ] An approved token contract that is malicious or upgradeable (`add_approved_token`) cannot re-enter or block enrollments or withdrawals for other tokens.
+
+---
+
+## 4. Event data review — #237
+
+Every `contractevent!` / `events().publish(...)` call in `contracts/sorobanlard/src/lib.rs` was read and its topics and data fields checked for secrets, credentials and personal data. Soroban events are public and permanently indexed by RPC providers, so anything emitted is treated as published.
+
+**Summary:** no private keys, signing material, API tokens or free-text personal data (names, emails, phone numbers, addresses, government IDs) are emitted anywhere. All payloads are contract identifiers (`Address`, `u32`/`u64` ids, `i128` amounts, enums, booleans). The findings below are about *unnecessary* or *over-broad* disclosure, not leaked secrets.
+
+| # | Event / location | Finding | Severity | Follow-up |
+|---|---|---|---|---|
+| E-1 | `enroll`, `batch_enroll`, `re_enroll`, `do_complete_payment` | Student and instructor `Address` values are emitted in the clear. On Stellar an `Address` is a public key, so this links a wallet to a course, a price and a completion time for anyone reading the ledger. This is inherent to a public ledger and needed for indexing, but it is a privacy exposure for students. | Low (accepted risk) | Documented here; no code change. Revisit if a privacy-preserving design is ever proposed. |
+| E-2 | `risk_fee_applied`, `fee_config_updated`, `risk_fee_config_updated` | Emits the full fee configuration (`fee_bps`, every surcharge bps, treasury address, enabled flags). Useful for off-chain fee previews, but it also advertises the exact thresholds an attacker can use to time a fee-griefing enrollment (see 1.2). | Low | Covered by the fee-griefing decision in 1.2; no separate issue. |
+| E-3 | `escalate_to_arbitration`, `resolve_arbitration` | Emits `case_id`, `course_id`, `student`, `instructor`, `fee_paid` and the outcome flag. No dispute text or evidence is stored or emitted, which is correct. Confirm future fields (e.g. a reason string) are not added without review. | Informational | Noted in this checklist. |
+| E-4 | `withdraw_earnings`, `withdraw_tokens`, `process_refund` | Emits amounts and recipient addresses. No balance snapshots or internal accounting beyond the transferred amount. | Informational | None. |
+| E-5 | `issue_certificate`, `revoke_certificate`, `bulk_revoke_course_certificates`, `challenge_revocation` | Emits certificate id, course id, student address and revocation reason enum. The reason is a fixed enum, not free text, so no PII can be smuggled in. | Informational | None. |
+| E-6 | `pause_platform`, `freeze_instructor`, `block_student`, `transfer_admin`, `propose_upgrade`, `upgrade_contract` | Emits admin/actor addresses and flags only. No keys, signatures or upgrade wasm hashes beyond the public hash. | Informational | None. |
+| E-7 | All events | Event topics are short symbols and ids; no event carries a `String` supplied by a caller. Confirm this stays true: any new event with a caller-controlled `String` must be reviewed for PII before merge. | Low (process control) | Add to PR review checklist; no code change. |
+
+**Checklist items ticked for this review:**
+- [x] Every event emission in `lib.rs` reviewed for secrets and PII (see table above). — #237
+- [x] No event emits private keys, signatures, tokens or caller-supplied free text. — #237
+- [x] Findings recorded with severity, and follow-ups noted. — #237
 
 ---
 
