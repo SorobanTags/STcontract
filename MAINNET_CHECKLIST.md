@@ -18,7 +18,8 @@ Read the table columns as follows:
   record it here.
 
 Getter functions let you confirm each value on-chain after you set it. Check
-every one before launch.
+every one before launch, and again after deployment using the commands in
+[section 9](#9-post-deployment-verification).
 
 > `get_platform_fee` requires the admin signature, so it cannot be read
 > anonymously. Use the other getters for public verification.
@@ -52,10 +53,10 @@ every one before launch.
 
 | # | Parameter | Setter | Unset default | Production value | Rationale |
 |---|---|---|---|---|---|
-| 4.1 | `admin` and `secondary_admin` | `init(admin, secondary_admin)`; `transfer_admin(admin1, admin2, new_admin, new_secondary_admin)` `[pair]` then `accept_admin(new_admin, new_secondary_admin)` | Set at `init`. Both must be distinct | Each a smart-account multisig, with disjoint signer sets | Pair operations need both roles. See [docs/admin-key-management.md](docs/admin-key-management.md). Transfers are limited to one per `17_280` ledgers |
+| 4.1 | `admin` and `secondary_admin` | `init(admin, secondary_admin)`; `transfer_admin(admin1, admin2, new_admin, new_secondary_admin)` `[pair]` then `accept_admin(new_admin, new_secondary_admin)` | Set at `init`. Both must be distinct | Each a smart-account multisig, with disjoint signer sets | Pair operations need both roles. See [docs/admin-key-management.md](docs/admin-key-management.md). Transfers are limited to one per `MIN_ADMIN_TRANSFER_COOLDOWN` (`17_280`) ledgers |
 | 4.2 | Admin role expiry | `set_admin_expiry(admin1, admin2, expires_at)` `[pair]` | Unset (no expiry) | Unset, or a dated rotation plan recorded before the expiry ledger | Once the ledger reaches the expiry, every admin call panics with `admin role has expired` |
 | 4.3 | Approvers | `add_approver(admin, approver)` / `remove_approver(admin, approver)` `[single]` | None | Keep the list as short as possible. Review each approver's key | Approvers can approve and reject courses, but cannot change configuration |
-| 4.4 | High-value course threshold (stroops) | `set_high_value_course_threshold(admin, threshold)` `[single]` | Unset. No course needs co-approval | Set it. **Team decision** on the value | Courses priced at or above the threshold need approval from two different admins (issue #167) |
+| 4.4 | High-value course threshold (stroops) | `set_high_value_course_threshold(admin, threshold)` `[single]` | Unset. No course needs co-approval | Set it. **Team decision** on the value | Courses priced at or above the threshold need approval from two different admins |
 | 4.5 | Platform pause state | `pause_platform(admin)` / `unpause_platform(admin)` `[single]` | Unpaused at `init` | Unpaused at launch, after all other items are verified | The contract has no public getter for the pause flag. Confirm it with a test enrollment on testnet and in the launch runbook |
 
 ## 5. Enrollment and capacity
@@ -63,7 +64,7 @@ every one before launch.
 | # | Parameter | Setter | Unset default | Production value | Rationale |
 |---|---|---|---|---|---|
 | 5.1 | Platform enrollment cap | `set_platform_enrollment_cap(admin, cap)` `[single]`. Pass `None` to remove the cap | No cap (unlimited) | **Team decision.** A launch cap limits the damage from an unexpected problem while the platform is monitored | Enrollments stop at the cap. Raise or remove it later with the same setter |
-| 5.2 | Max courses per instructor | `init(max_courses_per_instructor)`; `update_max_courses_limit(admin, new_max)` `[single]` | Set at `init`. The getter falls back to 50 | **Team decision.** Set it explicitly | Limits how many courses one instructor can register |
+| 5.2 | Max courses per instructor | `init(max_courses_per_instructor)`; `update_max_courses_limit(admin, new_max)` `[single]` | Set at `init`. The getter falls back to `50` | **Team decision.** Set it explicitly | Limits how many courses one instructor can register. Read it back with `get_max_courses_per_instructor` |
 | 5.3 | Minimum review delay (ledgers) | `update_min_review_delay(admin, delay)` `[single]` | `0`. **No delay** | **Team decision.** A non-zero value, for example `17_280` (about 1 day), is a reasonable starting point | This value does two things. `approve_course` refuses to run until `delay` ledgers have passed since `init`, and it refuses to approve a course until `delay` ledgers have passed since that course was registered. At `0`, approvals are allowed immediately after deployment |
 | 5.4 | Minimum completion duration (ledgers) | `update_min_completion_ledgers(admin, ledgers)` `[single]` | `0` | **Team decision.** Set it before the first course is registered | The value is copied into each course at registration. Changing it later affects only courses registered afterward. It sets the minimum time between `enroll` and `mark_completed` |
 
@@ -71,8 +72,8 @@ every one before launch.
 
 | # | Parameter | Setter | Unset default | Production value | Rationale |
 |---|---|---|---|---|---|
-| 6.1 | Refund window (ledgers) | `init(refund_window_ledgers)`; `update_refund_window(admin, window)` `[single]` | Set at `init`. The getter falls back to 1000 | **Team decision.** `17_280` (about 1 day) is the example used in the `init` doc comment | Refund requests after the window are rejected |
-| 6.2 | Revocation challenge period (ledgers) | `init(revocation_challenge_period)`; `set_revocation_challenge_period(admin, period)` `[single]` | Set at `init`. The fallback is `17_280` | **Team decision.** `17_280` is the default | Students can challenge a certificate revocation during this window |
+| 6.1 | Refund window (ledgers) | `init(refund_window_ledgers)`; `update_refund_window(admin, window)` `[single]` | Set at `init`. The getter falls back to `1000` | **Team decision.** `17_280` (about 1 day) is the example used in the `init` doc comment | Refund requests after the window are rejected. Read it back with `get_refund_window` |
+| 6.2 | Revocation challenge period (ledgers) | `init(revocation_challenge_period)`; `set_revocation_challenge_period(admin, period)` `[single]` | Set at `init`. The fallback is `17_280` | **Team decision.** `17_280` is the default | Students can challenge a certificate revocation during this window. Read it back with `get_revocation_challenge_period` |
 
 ## 7. Fixed constants (require a Wasm upgrade to change)
 
@@ -101,3 +102,131 @@ because changing it needs the upgrade process in
 - [ ] `get_upgrade_timelock` returns the agreed production value
 - [ ] `get_admin_expiry` is unset, or a rotation plan exists
 - [ ] The platform is unpaused only after all of the above are complete
+
+## 9. Post-deployment verification
+
+Run these commands after the first mainnet deployment and after every
+configuration change. They read the contract state through the public getters
+and confirm that what is on-chain matches what this checklist records. Replace
+`$CONTRACT_ID` with the deployed contract address and `$NETWORK` with the
+network name configured in your Stellar CLI (for example `mainnet`).
+
+Set the variables once per shell session:
+
+```bash
+export CONTRACT_ID=<deployed contract address>
+export NETWORK=mainnet
+```
+
+### 9.1 Fees and treasury
+
+```bash
+# 1.1 Platform default fee (percent). Requires the admin signature.
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  --source <admin-key> -- get_platform_fee
+
+# 1.2 Per-token fee (basis points) for each approved token
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_fee_config --token <token-address>
+
+# 1.3 Treasury address
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_treasury
+
+# 1.4 Arbitration fee per case (stroops). Must be non-zero.
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_arbitration_fee_config
+
+# 1.5 Risk surcharge switch
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_risk_config_enabled
+
+# 1.6 Risk surcharge values
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_risk_fee_config
+
+# 1.7 BTC/ETH token classification, for each approved token
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_token_btc_eth --token <token-address>
+```
+
+### 9.2 Token whitelist
+
+```bash
+# 2.1 Approved payment tokens. Confirm the list matches the recorded set.
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_approved_tokens
+```
+
+### 9.3 Upgrade governance
+
+```bash
+# 3.1 Upgrade time-lock (ledgers)
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_upgrade_timelock
+```
+
+### 9.4 Admin roles and access
+
+```bash
+# 4.1 Admin roles
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_admin
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_secondary_admin
+
+# 4.2 Admin role expiry. An unset value means no expiry.
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_admin_expiry
+
+# 4.3 Approvers
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_approvers
+
+# 4.4 High-value course threshold (stroops)
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_high_value_course_threshold
+```
+
+### 9.5 Enrollment and capacity
+
+```bash
+# 5.1 Platform enrollment cap. An unset value means no cap.
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_platform_enrollment_cap
+
+# 5.2 Max courses per instructor
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_max_courses_per_instructor
+
+# 5.3 Minimum review delay (ledgers)
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_min_review_delay
+
+# 5.4 Minimum completion duration (ledgers)
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_min_completion_ledgers
+```
+
+### 9.6 Refunds and certificates
+
+```bash
+# 6.1 Refund window (ledgers)
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_refund_window
+
+# 6.2 Revocation challenge period (ledgers)
+stellar contract invoke --id "$CONTRACT_ID" --network "$NETWORK" \
+  -- get_revocation_challenge_period
+```
+
+### 9.7 Post-deployment sign-off
+
+- [ ] Every command in sections 9.1 to 9.6 ran without error
+- [ ] Each returned value matches the value recorded in sections 1 to 6
+- [ ] `get_arbitration_fee_config` returns a non-zero `fee_per_case`
+- [ ] `get_approved_tokens` lists exactly the tokens recorded in 2.1, and each has an explicit `get_fee_config` rate
+- [ ] `get_upgrade_timelock` returns the agreed production value
+- [ ] `get_admin_expiry` is unset, or a rotation plan exists
+- [ ] The platform pause state was confirmed with a test enrollment, since no public getter exists
+- [ ] The output of this section is attached to the deployment record

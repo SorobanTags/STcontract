@@ -154,6 +154,29 @@
 //! same value and lose an increment. See the
 //! `test_stress_total_active_enrollments_sequential` regression test.
 //!
+//! ## Enrollment Cooldown After Refund (#249)
+//!
+//! To prevent rapid enroll → refund → enroll cycles, the admin may configure
+//! an optional cooldown via `set_enrollment_cooldown_ledgers(ledgers)` (read
+//! back with `get_enrollment_cooldown_ledgers()`). When the cooldown is
+//! non-zero, every processed refund records the ledger sequence at which the
+//! refund occurred (`DataKey::RefundCooldownLedger(student, course_id)`), and
+//! any subsequent `enroll`, `enroll_with_discount`, `batch_enroll`,
+//! `bundle_enroll` or `re_enroll` for that same (student, course) pair panics
+//! with `"enrollment cooldown active after refund"` until
+//! `refund_ledger + cooldown_ledgers` has elapsed. A cooldown of `0` (the
+//! default) disables the feature entirely.
+//!
+//! ## Capacity Events (#250)
+//!
+//! Whenever an enrollment brings a course's `total_enrollments` to its
+//! configured `max_capacity`, the contract emits a `course_capacity_reached`
+//! event carrying `(course_id, student, total_enrollments, ledger_sequence)`
+//! so indexers and the backend can react (e.g. close off-chain checkout or
+//! surface the waitlist). The event is emitted from the shared enrollment
+//! path, so it fires for `enroll`, `enroll_with_discount`, `batch_enroll`,
+//! `bundle_enroll`, `re_enroll` and waitlist promotions alike.
+//!
 //! ## Dispute Resolution & Arbitration
 //!
 //! `escalate_to_arbitration` records an `ArbitrationCase` and pulls the
@@ -2041,6 +2064,21 @@ impl SorobanLardContract {
 
                         env.storage().persistent().remove(&enrollment_key);
 
+                        // #249: remember when this refund happened so the
+                        // optional enrollment cooldown can be enforced.
+                        Self::record_refund_cooldown_ledger(&env, &student, &course_id);
+
+                        // #249: emit a documented event for the processed refund.
+                        env.events().publish(
+                            (Symbol::new(&env, "refund_processed"), course_id.clone()),
+                            (
+                                student.clone(),
+                                course_id.clone(),
+                                platform_amount + instructor_amount,
+                                env.ledger().sequence(),
+                            ),
+                        );
+
                         refund_count = refund_count
                             .checked_add(1)
                             .unwrap_or_else(|| panic!("refund count overflow"));
@@ -2101,6 +2139,78 @@ impl SorobanLardContract {
             (Symbol::new(&env, "course_archived"), course_id.clone()),
             (course_id.clone(), admin1.clone(), admin2.clone()),
         );
+    }
+
+    /// Configure the optional enrollment cooldown applied after a refund (#249).
+    ///
+    /// When `cooldown_ledgers` is greater than zero, a student whose refund
+    /// was processed for a course cannot re-enroll in that same course until
+    /// `refund_ledger + cooldown_ledgers` has elapsed. Passing `0` disables
+    /// the cooldown. Admin only.
+    ///
+    /// # Arguments
+    /// - `admin`            — platform admin (must sign)
+    /// - `cooldown_ledgers` — cooldown duration in ledgers (`0` disables)
+    ///
+    /// # Events
+    /// Emits `enrollment_cooldown_set` with `(cooldown_ledgers, admin)`.
+    pub fn set_enrollment_cooldown_ledgers(env: Env, admin: Address, cooldown_ledgers: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::EnrollmentCooldownLedgers, &cooldown_ledgers);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        env.events().publish(
+            (Symbol::new(&env, "enrollment_cooldown_set"), admin.clone()),
+            (cooldown_ledgers, admin),
+        );
+    }
+
+    /// Return the configured post-refund enrollment cooldown in ledgers.
+    ///
+    /// Returns `0` when no cooldown has been configured (the default).
+    pub fn get_enrollment_cooldown_ledgers(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::EnrollmentCooldownLedgers)
+            .unwrap_or(0)
+    }
+
+    /// Panic with `"enrollment cooldown active after refund"` when the
+    /// student is still inside the post-refund cooldown window for this
+    /// course (#249). No-op when the cooldown is `0` or no refund is recorded.
+    fn enforce_refund_cooldown(env: &Env, student: &Address, course_id: &String) {
+        let cooldown: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EnrollmentCooldownLedgers)
+            .unwrap_or(0);
+        if cooldown == 0 {
+            return;
+        }
+
+        let key = DataKey::RefundCooldownLedger(student.clone(), course_id.clone());
+        if let Some(refund_ledger) = env.storage().persistent().get::<_, u32>(&key) {
+            let ready_at = refund_ledger.saturating_add(cooldown);
+            if env.ledger().sequence() < ready_at {
+                panic!("enrollment cooldown active after refund");
+            }
+        }
+    }
+
+    /// Record the ledger at which a refund was processed for this
+    /// (student, course) pair so the cooldown can be enforced (#249).
+    fn record_refund_cooldown_ledger(env: &Env, student: &Address, course_id: &String) {
+        let key = DataKey::RefundCooldownLedger(student.clone(), course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&key, &env.ledger().sequence());
+        Self::extend_persistent_ttl(env, &key);
     }
 
     /// Instructor or admin updates course details (e.g. price, capacity).
@@ -2763,6 +2873,10 @@ impl SorobanLardContract {
         {
             panic!("already enrolled in this course");
         }
+
+        // #249: enforce the optional post-refund enrollment cooldown.
+        Self::enforce_refund_cooldown(env, student, course_id);
+
         if let Some(cap) = course.max_capacity {
             if course.total_enrollments >= cap {
                 panic!("course has reached maximum enrollment capacity");

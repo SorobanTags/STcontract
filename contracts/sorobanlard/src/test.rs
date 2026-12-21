@@ -16385,3 +16385,150 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUE 249: OPTIONAL ENROLLMENT COOLDOWN AFTER REFUND
+// ============================================================
+
+#[test]
+fn test_refund_cooldown_blocks_reenroll_within_window() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &100u32);
+    client.update_refund_cooldown(&admin, &10u32);
+    assert_eq!(client.get_refund_cooldown(), 10u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COOLDOWN-BLOCK",
+        500_000_000,
+    );
+    let cid = String::from_str(&env, "COOLDOWN-BLOCK");
+    let student = funded_student(&env, &token_id);
+
+    client.enroll(&student, &cid);
+    client.request_refund(&student, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &cid, &true);
+    assert!(!client.is_enrolled(&student, &cid));
+
+    // Still inside the cooldown window — re-enrollment must be rejected.
+    assert!(client.try_enroll(&student, &cid).is_err());
+    assert!(!client.is_enrolled(&student, &cid));
+}
+
+#[test]
+fn test_refund_cooldown_allows_reenroll_after_elapsed() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &100u32);
+    client.update_refund_cooldown(&admin, &10u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COOLDOWN-ELAPSED",
+        500_000_000,
+    );
+    let cid = String::from_str(&env, "COOLDOWN-ELAPSED");
+    let student = funded_student(&env, &token_id);
+
+    client.enroll(&student, &cid);
+    client.request_refund(&student, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &cid, &true);
+
+    // Advance past the cooldown window.
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+
+    client.enroll(&student, &cid);
+    assert!(client.is_enrolled(&student, &cid));
+}
+
+#[test]
+fn test_no_refund_cooldown_configured_allows_immediate_reenroll() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &100u32);
+    // Cooldown left at its default (disabled) value.
+    assert_eq!(client.get_refund_cooldown(), 0u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COOLDOWN-DISABLED",
+        500_000_000,
+    );
+    let cid = String::from_str(&env, "COOLDOWN-DISABLED");
+    let student = funded_student(&env, &token_id);
+
+    client.enroll(&student, &cid);
+    client.request_refund(&student, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &cid, &true);
+
+    // No cooldown configured — re-enrollment succeeds immediately.
+    client.enroll(&student, &cid);
+    assert!(client.is_enrolled(&student, &cid));
+}
+
+// ============================================================
+// ISSUE 250: COURSE REACHED MAX CAPACITY EVENT
+// ============================================================
+
+#[test]
+fn test_capacity_reached_event_emitted_only_when_course_fills() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_capped_course(
+        &env, &client, &token_id, &admin, &instructor, "CAP-EVENT", 1_000_000_000, 2,
+    );
+    let cid = String::from_str(&env, "CAP-EVENT");
+
+    // First enrollment: course is not yet full — no event.
+    client.enroll(&funded_student(&env, &token_id), &cid);
+    assert!(!has_event(&env, &contract_id, "course_capacity_reached"));
+
+    // Second enrollment fills the course — event must be emitted.
+    client.enroll(&funded_student(&env, &token_id), &cid);
+    assert!(has_event(&env, &contract_id, "course_capacity_reached"));
+
+    let (event_course_id, event_max): (String, u32) =
+        last_event_val(&env, &contract_id, "course_capacity_reached")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_course_id, cid);
+    assert_eq!(event_max, 2u32);
+}
+
+#[test]
+fn test_capacity_reached_event_not_emitted_for_uncapped_course() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "CAP-EVENT-UNCAPPED",
+        500_000_000,
+    );
+    let cid = String::from_str(&env, "CAP-EVENT-UNCAPPED");
+
+    client.enroll(&funded_student(&env, &token_id), &cid);
+    client.enroll(&funded_student(&env, &token_id), &cid);
+    assert!(!has_event(&env, &contract_id, "course_capacity_reached"));
+}
