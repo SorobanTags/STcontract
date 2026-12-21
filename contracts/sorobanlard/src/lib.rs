@@ -832,6 +832,16 @@ contract_data_key! {
         /// (instructor, token) pair. Written by `withdraw_earnings()` on every
         /// successful payout. Read by `get_withdrawal_history()`.
         WithdrawalHistory(Address, Address),
+        /// Per-course platform fee override in basis points, proposed by an
+        /// instructor and approved by the admin. Absent means the course uses
+        /// the token's default fee (`FeeConfig(token)` / `DefaultFee`).
+        /// Set by `propose_course_fee_override` (instructor) and
+        /// `approve_course_fee_override` (admin). Cleared by
+        /// `clear_course_fee_override` (admin).
+        CourseFeeOverrideBps(String),
+        /// Pending per-course fee override proposed by an instructor but not
+        /// yet approved by the admin. Stores the proposed fee in basis points.
+        PendingCourseFeeOverride(String),
     }
 }
 
@@ -2944,7 +2954,7 @@ impl SorobanLardContract {
             env,
             &course.token,
             effective_price,
-            Self::course_fee_override_bps(&course),
+            Self::course_fee_override_bps(&env, &course),
             is_new_customer,
             is_btc_eth,
         );
@@ -3211,7 +3221,7 @@ impl SorobanLardContract {
             env,
             &course.token,
             course.price,
-            Self::course_fee_override_bps(&course),
+            Self::course_fee_override_bps(env, &course),
             false,
             false,
         );
@@ -3460,7 +3470,7 @@ impl SorobanLardContract {
             &env,
             &course.token,
             course.price,
-            Self::course_fee_override_bps(&course),
+            Self::course_fee_override_bps(&env, &course),
             is_new_customer,
             is_btc_eth,
         );
@@ -5864,6 +5874,64 @@ impl SorobanLardContract {
         cert
     }
 
+    /// Look up the certificate issued to a specific student for a specific
+    /// course without knowing the certificate ID in advance.
+    ///
+    /// This is a convenience wrapper around `get_certificate` for callers that
+    /// have a (student, course_id) pair but not the certificate ID. It scans
+    /// the course's certificate index (populated by `issue_certificate`) and
+    /// returns the first non-revoked certificate whose `student` field matches
+    /// the requested address, or `None` if no such certificate exists.
+    ///
+    /// # Authorization
+    /// Only the student themselves, the course instructor, or the admin may
+    /// call this function (same rules as `get_certificate`).
+    ///
+    /// # Arguments
+    /// - `caller`    — authenticated caller (must be student, instructor, or admin)
+    /// - `student`   — the student whose certificate to look up
+    /// - `course_id` — the course to search within
+    ///
+    /// # Returns
+    /// `Some(Certificate)` if a certificate was issued to `student` for
+    /// `course_id` and has not been revoked, otherwise `None`.
+    pub fn get_certificate_by_student_and_course(
+        env: Env,
+        caller: Address,
+        student: Address,
+        course_id: String,
+    ) -> Option<Certificate> {
+        caller.require_auth();
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        let is_instructor = caller == course.instructor;
+        let is_student = caller == student;
+
+        if !is_student && !is_admin && !is_instructor {
+            panic!("unauthorized");
+        }
+
+        let cert_ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseCertificates(course_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        for i in 0..cert_ids.len() {
+            let cert_id = cert_ids.get(i).unwrap();
+            if let Some(cert) = Self::get_certificate_internal(&env, &cert_id) {
+                if cert.student == student && !cert.revoked {
+                    return Some(cert);
+                }
+            }
+        }
+
+        None
+    }
+
     /// List every certificate ID issued for a course, in issuance order.
     ///
     /// Populated by `issue_certificate` as an append-only index and consumed by
@@ -6044,7 +6112,16 @@ impl SorobanLardContract {
             .unwrap_or(false)
     }
 
-    fn course_fee_override_bps(course: &Course) -> Option<u32> {
+    fn course_fee_override_bps(env: &Env, course: &Course) -> Option<u32> {
+        // First, check for an admin-approved per-course fee override in storage.
+        if let Some(approved_bps) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, u32>(&DataKey2::CourseFeeOverrideBps(course.id.clone()))
+        {
+            return Some(approved_bps);
+        }
+        // Fall back to the registration-time override encoded in `platform_fee_percent`.
         // `platform_fee_percent == 0` means "follow the live token rate";
         // any other value is an explicit override captured at registration.
         if course.platform_fee_percent == 0 {
@@ -6340,6 +6417,31 @@ impl SorobanLardContract {
     // FEE & RISK MANAGEMENT
     // ============================================================
 
+    /// Private helper: returns the `FeeConfig` for a token, falling back to the
+    /// platform default when no per-token config has been set. Equivalent to
+    /// the public `get_fee_config` but takes `&Env` for use in internal call
+    /// paths.
+    fn get_fee_config_internal(env: &Env, token: &Address) -> FeeConfig {
+        if let Some(cfg) = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig(token.clone()))
+        {
+            cfg
+        } else {
+            let default_pct: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::DefaultFee)
+                .unwrap_or(20u32);
+            FeeConfig {
+                fee_bps: default_pct
+                    .checked_mul(100)
+                    .expect("DefaultFee out of expected range [0, 100]: overflow would indicate validation bug"),
+            }
+        }
+    }
+
     /// Admin sets or updates the per-token fee configuration.
     /// `fee_bps` (0-10000): e.g. 2000 = 20%, 500 = 5%, 0 = free.
     pub fn set_fee_config(env: Env, admin: Address, token: Address, fee_bps: u32) {
@@ -6384,6 +6486,152 @@ impl SorobanLardContract {
                     .expect("DefaultFee out of expected range [0, 100]: overflow would indicate validation bug"),
             }
         }
+    }
+
+    /// Instructor proposes a per-course platform fee override.
+    ///
+    /// The override replaces the token's default platform fee for enrollments
+    /// in this course only. It must be at least the token's current default
+    /// fee (instructors cannot undercut the platform minimum). The proposal
+    /// is stored as `PendingCourseFeeOverride` and does not take effect until
+    /// an admin calls `approve_course_fee_override`.
+    ///
+    /// # Arguments
+    /// - `instructor`   — the course instructor (must sign)
+    /// - `course_id`    — the course to propose the fee override for
+    /// - `override_bps` — proposed fee in basis points (0–10000)
+    ///
+    /// # Panics
+    /// - If the course does not exist or the caller is not the instructor
+    /// - If `override_bps` exceeds 10000
+    /// - If `override_bps` is below the token's current default fee
+    pub fn propose_course_fee_override(
+        env: Env,
+        instructor: Address,
+        course_id: String,
+        override_bps: u32,
+    ) {
+        instructor.require_auth();
+
+        if override_bps > 10000 {
+            panic!("override_bps cannot exceed 10000");
+        }
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        if instructor != course.instructor {
+            panic!("unauthorized: only the course instructor may propose a fee override");
+        }
+
+        if course.status == CourseStatus::Archived {
+            panic!("cannot set fee override on archived course");
+        }
+
+        // The override must not undercut the platform minimum for this token.
+        let default_cfg = Self::get_fee_config_internal(&env, &course.token);
+        if override_bps < default_cfg.fee_bps {
+            panic!("override_bps cannot be below the platform minimum fee for this token");
+        }
+
+        let pending_key = DataKey2::PendingCourseFeeOverride(course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&pending_key, &override_bps);
+        Self::extend_persistent_ttl(&env, &pending_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_fee_override_proposed"),
+                course_id.clone(),
+            ),
+            (instructor, override_bps),
+        );
+    }
+
+    /// Admin approves a pending per-course fee override proposed by the instructor.
+    ///
+    /// Once approved, `CourseFeeOverrideBps` is written and the pending proposal
+    /// is cleared. Subsequent enrollments in this course will use `override_bps`
+    /// as the platform fee instead of the token's default.
+    ///
+    /// # Arguments
+    /// - `admin`     — admin address (must sign)
+    /// - `course_id` — the course whose pending override to approve
+    ///
+    /// # Panics
+    /// - If the course does not exist
+    /// - If no pending proposal exists for this course
+    pub fn approve_course_fee_override(env: Env, admin: Address, course_id: String) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "approve_course_fee_override");
+
+        Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let pending_key = DataKey2::PendingCourseFeeOverride(course_id.clone());
+        let override_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .unwrap_or_else(|| panic!("no pending fee override for this course"));
+
+        env.storage().persistent().remove(&pending_key);
+
+        let approved_key = DataKey2::CourseFeeOverrideBps(course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&approved_key, &override_bps);
+        Self::extend_persistent_ttl(&env, &approved_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_fee_override_approved"),
+                course_id.clone(),
+            ),
+            (admin, override_bps),
+        );
+    }
+
+    /// Admin clears an approved per-course fee override, reverting the course
+    /// to the token's default platform fee.
+    ///
+    /// Also removes any pending (not yet approved) proposal for the same course.
+    ///
+    /// # Arguments
+    /// - `admin`     — admin address (must sign)
+    /// - `course_id` — the course whose override to clear
+    pub fn clear_course_fee_override(env: Env, admin: Address, course_id: String) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "clear_course_fee_override");
+
+        Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let approved_key = DataKey2::CourseFeeOverrideBps(course_id.clone());
+        let pending_key = DataKey2::PendingCourseFeeOverride(course_id.clone());
+
+        env.storage().persistent().remove(&approved_key);
+        env.storage().persistent().remove(&pending_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_fee_override_cleared"),
+                course_id.clone(),
+            ),
+            (admin, course_id),
+        );
+    }
+
+    /// Get the active per-course fee override in basis points, or `None` if no
+    /// approved override exists for this course.
+    ///
+    /// A pending (not yet admin-approved) proposal is not returned here — only
+    /// approved overrides affect enrollment fee calculations.
+    pub fn get_course_fee_override(env: Env, course_id: String) -> Option<u32> {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::CourseFeeOverrideBps(course_id))
     }
 
     /// Admin sets the arbitration fee configuration — the minimum fee
