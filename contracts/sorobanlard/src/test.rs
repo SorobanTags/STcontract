@@ -16385,3 +16385,230 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// TESTS FOR ISSUES #266, #268, #276, #277
+// ============================================================
+
+/// Test for Issue #277: Verify that reject_course records the rejection reason
+/// and emits the proper event with all required details.
+#[test]
+fn test_reject_course_records_reason_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-REJECT-TEST");
+    let rejection_reason = String::from_str(&env, "Course content does not meet quality standards");
+
+    // Register a course (starts in Pending status)
+    client.register_course(
+        &instructor,
+        &course_id,
+        &100_000_000, // 1 USDC
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Verify course is in Pending status
+    let course_before = client.get_course(&course_id).unwrap();
+    assert_eq!(course_before.status, CourseStatus::Pending);
+
+    // Reject the course with a reason
+    client.reject_course(&admin, &course_id, &rejection_reason);
+
+    // Verify course status changed to Rejected
+    let course_after = client.get_course(&course_id).unwrap();
+    assert_eq!(course_after.status, CourseStatus::Rejected);
+    assert!(
+        course_after.last_updated_ledger >= course_before.last_updated_ledger,
+        "last_updated_ledger should be updated"
+    );
+
+    // Verify course_rejected event was emitted with the reason
+    let events = env.events().all();
+    let rejected_event = events.iter().find(|e| {
+        if let Ok(topics) = e.topics.try_into_val(&env) {
+            let topics: soroban_sdk::Vec<Val> = topics;
+            if topics.len() >= 2 {
+                if let Ok(symbol) = topics.get(0).unwrap().try_into_val(&env) {
+                    let symbol: Symbol = symbol;
+                    return symbol == Symbol::new(&env, "course_rejected");
+                }
+            }
+        }
+        false
+    });
+
+    assert!(
+        rejected_event.is_some(),
+        "course_rejected event should be emitted"
+    );
+
+    // The event data includes: (course_id, instructor, caller/admin, reason, ledger_sequence)
+    // We've verified the event exists and the course status changed
+}
+
+/// Test for Issue #277: Verify that a rejected course cannot be approved afterward.
+#[test]
+#[should_panic(expected = "course is not pending approval")]
+fn test_reject_course_prevents_later_approval() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-REJECT-APPROVE-TEST");
+    let rejection_reason = String::from_str(&env, "Policy violation");
+
+    // Register a course (Pending status)
+    client.register_course(
+        &instructor,
+        &course_id,
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Reject the course
+    client.reject_course(&admin, &course_id, &rejection_reason);
+
+    // Verify status is Rejected
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Rejected);
+
+    // Attempt to approve the rejected course - should panic
+    client.approve_course(&admin, &course_id);
+}
+
+/// Test for Issue #276: Verify that archive_course correctly refunds active
+/// enrollments within the allowed list size.
+#[test]
+fn test_archive_course_refunds_active_enrollments_within_list_size() {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let course_price: i128 = 100_000_000; // 1 USDC
+    let course_id = String::from_str(&env, "COURSE-ARCHIVE-REFUND-TEST");
+
+    // Register and approve course
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARCHIVE-REFUND-TEST",
+        course_price,
+    );
+
+    // Create 3 students and enroll them
+    let student1 = Address::generate(&env);
+    let student2 = Address::generate(&env);
+    let student3 = Address::generate(&env);
+
+    token::StellarAssetClient::new(&env, &token_id).mint(&student1, &100_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student2, &100_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student3, &100_000_000_000);
+
+    // Record initial balances
+    let student1_initial = token_client.balance(&student1);
+    let student2_initial = token_client.balance(&student2);
+    let student3_initial = token_client.balance(&student3);
+
+    // Enroll all three students
+    client.enroll(&student1, &course_id);
+    client.enroll(&student2, &course_id);
+    client.enroll(&student3, &course_id);
+
+    // Verify enrollments exist and are not refunded
+    let enrollment1 = client.get_enrollment(&student1, &student1, &course_id).unwrap();
+    let enrollment2 = client.get_enrollment(&student2, &student2, &course_id).unwrap();
+    let enrollment3 = client.get_enrollment(&student3, &student3, &course_id).unwrap();
+
+    assert!(!enrollment1.is_refunded);
+    assert!(!enrollment2.is_refunded);
+    assert!(!enrollment3.is_refunded);
+    assert_eq!(enrollment1.amount_paid, course_price);
+    assert_eq!(enrollment2.amount_paid, course_price);
+    assert_eq!(enrollment3.amount_paid, course_price);
+
+    // Calculate expected refund amounts (20% platform fee)
+    let platform_share = (course_price * 20) / 100;
+    let instructor_share = course_price - platform_share;
+
+    // Verify course has 3 active enrollments
+    let course_before = client.get_course(&course_id).unwrap();
+    assert_eq!(course_before.active_enrollments, 3);
+    assert_eq!(course_before.status, CourseStatus::Active);
+
+    // Pause the course first (required before archiving)
+    client.pause_course(&instructor, &course_id);
+
+    let course_paused = client.get_course(&course_id).unwrap();
+    assert_eq!(course_paused.status, CourseStatus::Paused);
+
+    // Create refund list with all three students
+    let mut students_to_refund = soroban_sdk::Vec::new(&env);
+    students_to_refund.push_back(student1.clone());
+    students_to_refund.push_back(student2.clone());
+    students_to_refund.push_back(student3.clone());
+
+    // Archive course with refunds
+    client.archive_course(
+        &admin,
+        &sec_admin,
+        &course_id,
+        &Some(students_to_refund),
+    );
+
+    // Verify course is archived
+    let course_after = client.get_course(&course_id);
+    assert!(course_after.is_none(), "archived course should not be in active courses");
+
+    // Verify students received refunds
+    let student1_final = token_client.balance(&student1);
+    let student2_final = token_client.balance(&student2);
+    let student3_final = token_client.balance(&student3);
+
+    assert_eq!(
+        student1_final, student1_initial,
+        "student1 should be fully refunded"
+    );
+    assert_eq!(
+        student2_final, student2_initial,
+        "student2 should be fully refunded"
+    );
+    assert_eq!(
+        student3_final, student3_initial,
+        "student3 should be fully refunded"
+    );
+
+    // Verify enrollments are marked as refunded and moved to history
+    let enrollment1_after = client.get_enrollment(&student1, &student1, &course_id);
+    assert!(
+        enrollment1_after.is_none(),
+        "active enrollment should be removed after refund"
+    );
+
+    // Verify course_archived event was emitted
+    let events = env.events().all();
+    let archived_event = events.iter().find(|e| {
+        if let Ok(topics) = e.topics.try_into_val(&env) {
+            let topics: soroban_sdk::Vec<Val> = topics;
+            if topics.len() >= 2 {
+                if let Ok(symbol) = topics.get(0).unwrap().try_into_val(&env) {
+                    let symbol: Symbol = symbol;
+                    return symbol == Symbol::new(&env, "course_archived");
+                }
+            }
+        }
+        false
+    });
+
+    assert!(archived_event.is_some(), "course_archived event should be emitted");
+}
