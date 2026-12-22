@@ -33,6 +33,12 @@ and update the backend mapping in the same PR.
 | Insufficient balance / transfer failure during enrollment | Payment could not be completed; no enrollment was created. | `402` `PAYMENT_FAILED` |
 | Enrollment already exists | You are already enrolled in this course. | `409` `ALREADY_ENROLLED` |
 | Enrollment not found | No enrollment record exists for this student and course. | `404` `ENROLLMENT_NOT_FOUND` |
+| `invalid price` / negative or non-positive course price | The requested course price is not valid; the price was not changed. | `400` `INVALID_PRICE` |
+| `price update delay not elapsed` | The new course price is still within its delay window for existing buyers; it will take effect once the delay has passed. | `409` `PRICE_UPDATE_PENDING` |
+| `no pending price update` | There is no scheduled price change to cancel or apply for this course. | `404` `PRICE_UPDATE_NOT_FOUND` |
+| `invalid gift recipient` / recipient is the payer or the zero address | The enrollment cannot be gifted to this address; choose a different recipient. | `400` `INVALID_GIFT_RECIPIENT` |
+| `gift recipient already enrolled` | The recipient is already enrolled in this course, so the gift cannot be delivered. | `409` `ALREADY_ENROLLED` |
+| `gift amount mismatch` / insufficient payment for gift | The payment provided does not cover the course price for the gifted enrollment. | `402` `PAYMENT_FAILED` |
 | Certificate already issued | A certificate has already been issued for this enrollment. | `409` `CERTIFICATE_EXISTS` |
 | Certificate not found | The requested certificate does not exist. | `404` `CERTIFICATE_NOT_FOUND` |
 | Certificate revoked | This certificate has been revoked and is no longer valid. | `410` `CERTIFICATE_REVOKED` |
@@ -71,3 +77,5 @@ mapping in sync.
 - [ ] If this PR changes an API error `code` or status, update the table above.
 - [ ] If this PR changes approved-token validation, update the
       "Approved-token validation" section and its regression tests.
+- [ ] If this PR adds a new feature entry point that can fail, document its
+      panic conditions above and add regression tests covering each failure.

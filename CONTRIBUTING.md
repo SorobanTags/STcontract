@@ -15,6 +15,45 @@ submitting changes.
 Before opening a pull request, run the relevant validation and report the exact
 command and its result in the pull request description. For example:
 
+## Pre-commit hooks
+
+This repository ships a [pre-commit](https://pre-commit.com/) configuration in
+`.pre-commit-config.yaml` that runs `rustfmt` and `clippy` before each commit,
+matching the backend repository conventions. The hooks run:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --all-targets --all-features -- -D warnings`
+
+### Installing the hooks
+
+Install `pre-commit` (for example with `pipx install pre-commit` or
+`pip install --user pre-commit`), then from the repository root:
+
+```sh
+pre-commit install
+```
+
+The hooks now run automatically on `git commit`. To run them manually against
+all tracked files:
+
+```sh
+pre-commit run --all-files
+```
+
+### Verifying on a clean clone
+
+To confirm the hooks work from a fresh checkout:
+
+```sh
+git clone <your-fork-url> sorobanlard && cd sorobanlard
+pre-commit install
+pre-commit run --all-files
+```
+
+The command should exit successfully with both `cargo fmt` and `cargo clippy`
+reporting `Passed`. CI runs the same checks, so a green local run means the
+formatting and lint gates will pass in CI as well.
+
 ## Contract workspace layout
 
 Use this map to find where each kind of change belongs:
@@ -204,6 +243,8 @@ panic strings; run it locally with the command documented in the workflow.
 ## Pull requests
 
 - Branch from `main` and keep each PR focused.
+- Install the pre-commit hooks (`pre-commit install`) so `cargo fmt` and
+  `cargo clippy` run before every commit.
 - Run `cargo fmt --check` and `cargo test` before opening a PR.
 - Add or update tests for any behaviour change, especially new events, guards,
   and storage keys.
@@ -215,8 +256,10 @@ panic strings; run it locally with the command documented in the workflow.
 
 Every push and pull request runs the CI workflow defined in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which executes
-`cargo test --workspace` and caches the cargo registry and `target`
-directories to keep runs fast.
+`cargo test --workspace`, `cargo fmt --all -- --check`, and
+`cargo clippy --all-targets --all-features -- -D warnings` (the same checks as
+the pre-commit hooks), and caches the cargo registry and `target` directories
+to keep runs fast.
 
 Maintainers should configure branch protection on `main` so the CI check is
 **required for merge**. This is applied in the repository settings (Settings →

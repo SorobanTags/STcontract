@@ -2103,6 +2103,146 @@ impl SorobanLardContract {
         );
     }
 
+    /// Schedule a course price change that only takes effect after a delay.
+    ///
+    /// Existing (pending) enrollments are unaffected: the course keeps its
+    /// current price until `effective_ledger` is reached, so any enrollment
+    /// submitted before then is charged the old price. Once the ledger
+    /// sequence reaches `effective_ledger`, `enroll` / `batch_enroll` /
+    /// `gift_enrollment` charge the new price.
+    ///
+    /// # Arguments
+    /// - `caller`           — must be the course instructor or admin (must sign)
+    /// - `course_id`        — the course whose price is being changed
+    /// - `new_price`        — the new price in token stroops (0 for free)
+    /// - `delay_ledgers`    — number of ledgers from now until the new price applies
+    ///
+    /// # Panics
+    /// - `course not found` — no course with `course_id`
+    /// - `unauthorized` — caller is neither the instructor nor an admin
+    /// - `instructor is frozen` — the course instructor is frozen
+    /// - `cannot update archived course` — the course is archived
+    /// - `price cannot be negative` — `new_price < 0`
+    /// - `price is outside the expected USDC precision range ...` — non-zero price out of range
+    /// - `delay must be greater than zero` — `delay_ledgers == 0`
+    /// - `delay exceeds maximum allowed` — `delay_ledgers > MAX_PRICE_UPDATE_DELAY_LEDGERS`
+    ///
+    /// # Events
+    /// Emits `course_price_update_scheduled` with
+    /// `(course_id, new_price, effective_ledger, caller)`.
+    pub fn update_course_price_with_delay(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        new_price: i128,
+        delay_ledgers: u32,
+    ) -> u32 {
+        caller.require_auth();
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        let is_instructor = caller == course.instructor;
+
+        if !is_admin && !is_instructor {
+            panic!("unauthorized");
+        }
+
+        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            panic!("instructor is frozen");
+        }
+
+        if course.status == CourseStatus::Archived {
+            panic!("cannot update archived course");
+        }
+
+        if new_price < 0 {
+            panic!("price cannot be negative");
+        }
+        if new_price != 0
+            && (new_price < Self::MIN_COURSE_PRICE_STROOPS
+                || new_price > Self::MAX_COURSE_PRICE_STROOPS)
+        {
+            panic!("price is outside the expected USDC precision range (0 for free, or 0.01-100000 USDC in stroops)");
+        }
+
+        if delay_ledgers == 0 {
+            panic!("delay must be greater than zero");
+        }
+        if delay_ledgers > Self::MAX_PRICE_UPDATE_DELAY_LEDGERS {
+            panic!("delay exceeds maximum allowed");
+        }
+
+        let effective_ledger = env
+            .ledger()
+            .sequence()
+            .checked_add(delay_ledgers)
+            .unwrap_or_else(|| panic!("effective ledger overflow"));
+
+        let pending = PendingPriceUpdate {
+            new_price,
+            effective_ledger,
+            scheduled_by: caller.clone(),
+        };
+
+        let pending_key = DataKey::PendingPriceUpdate(course_id.clone());
+        env.storage().persistent().set(&pending_key, &pending);
+        Self::extend_persistent_ttl(&env, &pending_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_price_update_scheduled"),
+                course_id.clone(),
+            ),
+            (course_id, new_price, effective_ledger, caller),
+        );
+
+        effective_ledger
+    }
+
+    /// Return the pending (not yet effective) price update for a course, if any.
+    pub fn get_pending_price_update(env: Env, course_id: String) -> Option<PendingPriceUpdate> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingPriceUpdate(course_id))
+    }
+
+    /// Resolve the price that applies to a course at the current ledger.
+    ///
+    /// If a pending price update exists and its `effective_ledger` has been
+    /// reached, the course's stored price is updated in place (and the pending
+    /// record removed) before the effective price is returned. Otherwise the
+    /// course's current price is returned unchanged, so pending enrollments
+    /// keep paying the old price until the delay elapses.
+    fn effective_course_price(env: &Env, course: &mut Course, course_id: &String) -> i128 {
+        let pending_key = DataKey::PendingPriceUpdate(course_id.clone());
+        let pending: Option<PendingPriceUpdate> = env.storage().persistent().get(&pending_key);
+
+        if let Some(pending) = pending {
+            if env.ledger().sequence() >= pending.effective_ledger {
+                course.price = pending.new_price;
+                course.version = course
+                    .version
+                    .checked_add(1)
+                    .unwrap_or_else(|| panic!("course version overflow"));
+                course.last_updated_ledger = env.ledger().sequence();
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::Course(course_id.clone()), course);
+                Self::extend_persistent_ttl(env, &DataKey::Course(course_id.clone()));
+                env.storage().persistent().remove(&pending_key);
+
+                env.events().publish(
+                    (Symbol::new(env, "course_price_updated"), course_id.clone()),
+                    (course_id.clone(), pending.new_price, course.version),
+                );
+            }
+        }
+
+        course.price
+    }
+
     /// Instructor or admin updates course details (e.g. price, capacity).
     /// Increments the course version so prior student enrollments remain bound to
     /// their original enrollment terms.
@@ -2523,6 +2663,60 @@ impl SorobanLardContract {
         Self::enroll_internal(&env, &student, &course_id);
     }
 
+    /// Gift an enrollment to another address: the payer signs and pays the
+    /// course price, while the enrollment (and any certificate) belongs to
+    /// `recipient`.
+    ///
+    /// The recipient must pass every enrollment guard (not blocked, not
+    /// already enrolled, course active, capacity available, prerequisites
+    /// met, ...). The payer must not be the recipient, and the payer must not
+    /// be the course instructor. Payment is split exactly as in `enroll()`:
+    /// the platform fee goes to the treasury and the instructor share is
+    /// credited to `DataKey::InstructorEarnings`.
+    ///
+    /// # Arguments
+    /// - `payer`     — address paying for the enrollment (must sign)
+    /// - `recipient` — address receiving the enrollment
+    /// - `course_id` — the course to enroll the recipient in
+    ///
+    /// # Panics
+    /// - `payer cannot gift enrollment to themselves` — `payer == recipient`
+    /// - `instructor cannot gift enrollment to own course` — payer is the instructor
+    /// - `student is blocked` — recipient is blocked
+    /// - `already enrolled in this course` — recipient already holds an enrollment
+    /// - `course has reached maximum enrollment capacity` — course is full
+    /// - plus any other guard enforced by `validate_enrollment`
+    ///
+    /// # Events
+    /// Emits `enrollment_gifted` with `(course_id, payer, recipient, amount_paid)`.
+    pub fn gift_enrollment(env: Env, payer: Address, recipient: Address, course_id: String) {
+        payer.require_auth();
+
+        if payer == recipient {
+            panic!("payer cannot gift enrollment to themselves");
+        }
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        if payer == course.instructor {
+            panic!("instructor cannot gift enrollment to own course");
+        }
+
+        // Run every enrollment guard against the recipient so a gift cannot
+        // bypass blocking, capacity, prerequisites or duplicate checks.
+        let validated = Self::validate_enrollment(&env, &recipient, &course_id);
+
+        Self::enroll_internal_validated(&env, &recipient, &course_id, &validated);
+
+        let amount_paid = Self::effective_course_price(&env, &mut validated.clone(), &course_id);
+
+        env.events().publish(
+            (Symbol::new(&env, "enrollment_gifted"), course_id.clone()),
+            (course_id, payer, recipient, amount_paid),
+        );
+    }
+
     /// Enroll a student with a validated discount applied to the course price.
     ///
     /// `discount_bps` is expressed in basis points and must not exceed
@@ -2874,9 +3068,10 @@ impl SorobanLardContract {
     ) {
         let mut course = Self::validate_enrollment(env, student, course_id);
         let token_client = token::Client::new(env, &course.token);
+        let base_price = Self::effective_course_price(env, &mut course, course_id);
         let effective_price = match discount_bps {
-            Some(bps) => Self::discounted_price(&env, course.price, bps),
-            None => course.price,
+            Some(bps) => Self::discounted_price(&env, base_price, bps),
+            None => base_price,
         };
 
         // #178 — Circuit breaker early-exit: if a prior failed invocation has already

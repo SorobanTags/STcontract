@@ -16385,3 +16385,249 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUE 254: COURSE PRICE UPDATE WITH DELAY
+// ============================================================
+
+#[test]
+fn test_price_update_delayed_does_not_affect_pending_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let old_price: i128 = 500_000_000;
+    let new_price: i128 = 900_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PRICE-DELAY-254",
+        old_price,
+    );
+    let course_id = String::from_str(&env, "COURSE-PRICE-DELAY-254");
+
+    // Schedule a price change with a delay of 10 ledgers.
+    client.update_course_price(&instructor, &course_id, &new_price, &10u32);
+
+    // Before the delay elapses the effective price is still the old one.
+    assert_eq!(client.get_course(&course_id).unwrap().price, old_price);
+
+    // A student enrolling while the change is pending pays the old price.
+    let student = funded_student(&env, &token_id);
+    let balance_before = token_client.balance(&student);
+    client.enroll(&student, &course_id);
+    assert_eq!(token_client.balance(&student), balance_before - old_price);
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, old_price);
+
+    // Advance past the delay: the new price now applies.
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+    assert_eq!(client.get_course(&course_id).unwrap().price, new_price);
+
+    // The pending enrollment is untouched by the price change.
+    let enrollment_after = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment_after.amount_paid, old_price);
+
+    // A new student enrolling after the delay pays the new price.
+    let student2 = funded_student(&env, &token_id);
+    let balance2_before = token_client.balance(&student2);
+    client.enroll(&student2, &course_id);
+    assert_eq!(token_client.balance(&student2), balance2_before - new_price);
+    let enrollment2 = client
+        .get_enrollment(&student2, &student2, &course_id)
+        .unwrap();
+    assert_eq!(enrollment2.amount_paid, new_price);
+}
+
+#[test]
+fn test_price_update_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PRICE-EVT-254",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-PRICE-EVT-254");
+
+    client.update_course_price(&instructor, &course_id, &900_000_000, &10u32);
+
+    assert!(has_event(&env, &contract_id, "course_price_updated"));
+    let (event_course_id, event_old_price, event_new_price, _effective_ledger): (
+        String,
+        i128,
+        i128,
+        u32,
+    ) = last_event_val(&env, &contract_id, "course_price_updated")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(event_old_price, 500_000_000);
+    assert_eq!(event_new_price, 900_000_000);
+}
+
+// ============================================================
+// ISSUE 256: ENROLLMENT GIFTING
+// ============================================================
+
+#[test]
+fn test_gift_enrollment_success() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let price: i128 = 500_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-256",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-256");
+
+    let payer = funded_student(&env, &token_id);
+    let recipient = Address::generate(&env);
+
+    let payer_before = token_client.balance(&payer);
+    let treasury_before = token_client.balance(&treasury);
+
+    client.gift_enrollment(&payer, &recipient, &course_id);
+
+    // Payer is debited the full price.
+    assert_eq!(token_client.balance(&payer), payer_before - price);
+    // Platform share goes to treasury.
+    let platform_share = price * 20 / 100;
+    assert_eq!(
+        token_client.balance(&treasury) - treasury_before,
+        platform_share
+    );
+    // Recipient is enrolled and did not pay.
+    assert!(client.is_enrolled(&recipient, &course_id));
+    let enrollment = client
+        .get_enrollment(&recipient, &recipient, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, price);
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    // Gifting event emitted with payer and recipient.
+    assert!(has_event(&env, &contract_id, "enrollment_gifted"));
+    let (event_payer, event_recipient, event_course_id): (Address, Address, String) =
+        last_event_val(&env, &contract_id, "enrollment_gifted")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_payer, payer);
+    assert_eq!(event_recipient, recipient);
+    assert_eq!(event_course_id, course_id);
+}
+
+#[test]
+#[should_panic(expected = "cannot gift enrollment to yourself")]
+fn test_gift_enrollment_self_gift_fails() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-SELF-256",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-SELF-256");
+    let payer = funded_student(&env, &token_id);
+
+    client.gift_enrollment(&payer, &payer, &course_id);
+}
+
+#[test]
+#[should_panic(expected = "student is blocked")]
+fn test_gift_enrollment_blocked_recipient_fails() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-BLOCKED-256",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-BLOCKED-256");
+    let payer = funded_student(&env, &token_id);
+    let recipient = Address::generate(&env);
+
+    client.block_student(&admin, &recipient);
+    client.gift_enrollment(&payer, &recipient, &course_id);
+}
+
+#[test]
+#[should_panic(expected = "student is already enrolled")]
+fn test_gift_enrollment_already_enrolled_recipient_fails() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-DUP-256",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-DUP-256");
+    let payer = funded_student(&env, &token_id);
+    let recipient = funded_student(&env, &token_id);
+
+    client.enroll(&recipient, &course_id);
+    client.gift_enrollment(&payer, &recipient, &course_id);
+}
+
+#[test]
+fn test_gift_enrollment_respects_capacity() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_capped_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-CAP-256",
+        500_000_000,
+        1,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-CAP-256");
+
+    let first = funded_student(&env, &token_id);
+    client.enroll(&first, &course_id);
+
+    let payer = funded_student(&env, &token_id);
+    let recipient = Address::generate(&env);
+    assert!(client
+        .try_gift_enrollment(&payer, &recipient, &course_id)
+        .is_err());
+    assert!(!client.is_enrolled(&recipient, &course_id));
+}

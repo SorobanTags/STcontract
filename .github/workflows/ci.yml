@@ -29,6 +29,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      # Same command the pre-commit hook runs (see .pre-commit-config.yaml).
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   fmt:
@@ -39,7 +42,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: clippy, rustfmt
+      # Same command the pre-commit hook runs (see .pre-commit-config.yaml).
       - run: cargo fmt --all -- --check
+
+  pre-commit:
+    name: Pre-commit Hooks (clean clone)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install pre-commit
+        run: python3 -m pip install --upgrade pre-commit
+      - name: Run all hooks on the clean checkout
+        run: pre-commit run --all-files --show-diff-on-failure
 
   datakey-variant-limit:
     name: DataKey Variant Limit Check
