@@ -622,6 +622,28 @@ pub struct WithdrawalRecord {
     pub ledger: u32,
 }
 
+/// One entry in a course's revenue-sharing configuration.
+///
+/// When a course has an active revenue split (see `DataKey2::CourseRevenueSplits`),
+/// the instructor's share of each enrollment payment is divided among these
+/// entries in proportion to their `share_bps` values instead of going entirely
+/// to `Course::instructor`.
+///
+/// `share_bps` is expressed in basis points (1/100 of a percent):
+/// - 10 000 bps = 100 %
+/// - 5 000 bps = 50 %
+///
+/// The sum of all `share_bps` values in a split Vec **must** equal 10 000.
+/// Dust from integer truncation accrues to the first entry.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstructorSplit {
+    /// Recipient address for this portion of the instructor share.
+    pub address: Address,
+    /// Fraction of the instructor share in basis points (0–10 000).
+    pub share_bps: u32,
+}
+
 // ============================================================
 // STORAGE KEYS
 // ============================================================
@@ -832,6 +854,13 @@ contract_data_key! {
         /// (instructor, token) pair. Written by `withdraw_earnings()` on every
         /// successful payout. Read by `get_withdrawal_history()`.
         WithdrawalHistory(Address, Address),
+        /// Per-course instructor revenue-split configuration.
+        /// Stores a `Vec<InstructorSplit>` whose `share_bps` values sum to
+        /// 10 000 (100 %). When present, the instructor's enrollment share is
+        /// distributed across all entries instead of going entirely to
+        /// `Course::instructor`. Absent means 100 % goes to the course
+        /// instructor. Set / cleared by `set_revenue_splits`.
+        CourseRevenueSplits(String),
     }
 }
 
@@ -3025,10 +3054,13 @@ impl SorobanLardContract {
                 );
             }
 
-            // Credit instructor earnings — pull-based withdrawal model
+            // Credit instructor earnings — pull-based withdrawal model.
+            // If a revenue split is configured for this course, the instructor
+            // share is distributed across all split recipients instead.
             if instructor_amount > 0 {
-                Self::credit_instructor_earnings(
+                Self::credit_splits_or_instructor(
                     env,
+                    course_id,
                     &course.instructor,
                     &course.token,
                     instructor_amount,
@@ -6287,6 +6319,77 @@ impl SorobanLardContract {
             .unwrap_or_else(|| panic!("overflow computing instructor total earnings"));
         env.storage().persistent().set(&total_key, &new_total);
         Self::extend_persistent_ttl(env, &total_key);
+    }
+
+    /// Distribute `amount` to all revenue-split recipients, or to the sole
+    /// instructor when no split is configured.
+    ///
+    /// When a split is present the first entry absorbs any dust left over
+    /// from integer basis-point division, so the total credited always
+    /// equals `amount` exactly. Each recipient's share is computed as
+    /// `amount * share_bps / 10_000`; the last entry receives the remainder.
+    ///
+    /// An event `revenue_split_paid` is emitted per recipient so indexers
+    /// can reconcile each party's share without reading storage.
+    fn credit_splits_or_instructor(
+        env: &Env,
+        course_id: &String,
+        instructor: &Address,
+        token: &Address,
+        amount: i128,
+    ) {
+        if amount <= 0 {
+            return;
+        }
+
+        let splits_key = DataKey2::CourseRevenueSplits(course_id.clone());
+        let splits: Option<Vec<InstructorSplit>> = env.storage().persistent().get(&splits_key);
+
+        match splits {
+            None => {
+                Self::credit_instructor_earnings(env, instructor, token, amount);
+            }
+            Some(splits) => {
+                let mut distributed: i128 = 0;
+                let n = splits.len();
+                for i in 0..n {
+                    let split = splits.get(i).unwrap();
+                    let recipient_amount = if i == n - 1 {
+                        // Last entry gets whatever remains so dust is never lost.
+                        amount
+                            .checked_sub(distributed)
+                            .unwrap_or_else(|| panic!("revenue split arithmetic underflow"))
+                    } else {
+                        amount
+                            .checked_mul(split.share_bps as i128)
+                            .map(|v| v / 10_000)
+                            .unwrap_or_else(|| panic!("overflow computing revenue split"))
+                    };
+
+                    if recipient_amount > 0 {
+                        Self::credit_instructor_earnings(
+                            env,
+                            &split.address,
+                            token,
+                            recipient_amount,
+                        );
+                        env.events().publish(
+                            (Symbol::new(env, "revenue_split_paid"), course_id.clone()),
+                            (
+                                split.address.clone(),
+                                recipient_amount,
+                                split.share_bps,
+                                env.ledger().sequence(),
+                            ),
+                        );
+                    }
+
+                    distributed = distributed
+                        .checked_add(recipient_amount)
+                        .unwrap_or_else(|| panic!("revenue split accumulator overflow"));
+                }
+            }
+        }
     }
 
     fn debit_instructor_earnings(env: &Env, instructor: &Address, token: &Address, amount: i128) {
