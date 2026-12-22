@@ -32,6 +32,27 @@ most state-changing methods perform and are not listed below.
 | Arbitration case lists (`CourseArbitrationCases`, `StudentArbitrationCases`, `ArbitrationCaseKey`) | Yes — append, escalate, resolve, timeout | No | **Yes** |
 | Other persistent `DataKey2` records | Written with the network default TTL unless the writer extends them | No | **Yes** |
 
+## Audit findings (#229)
+
+Cross-checked against the `extend_persistent_ttl` / `persistent().extend_ttl`
+calls in `contracts/sorobanlard/src/lib.rs`. Every row above matches the code:
+no writer or reader has started or stopped extending its TTL since the table was
+last updated. The rows marked **Yes** in the last column are the confirmed
+findings; each has a follow-up issue opened from #229:
+
+| Severity | Record family | Follow-up |
+|---|---|---|
+| High | `DataKey::Certificate` — `get_certificate` / `verify_certificate` do not extend, so a certificate can be archived while still being verified | Opened from #229 |
+| High | `DataKey::Enrollment` — no read path extends; archived enrollments block completion/certificate checks | Opened from #229 |
+| Medium | `DataKey::ArchivedCourse`, `DataKey::CourseInstructorRef` — write-only renewal, no read extension | Opened from #229 |
+| Medium | `DataKey2::EnrollmentByRef` — renewed only on reference generation | Opened from #229 |
+| Medium | `DataKey::CourseList`, `DataKey::InstructorRegistry` — expire if no new course is registered within the TTL window | Opened from #229 |
+| Medium | `DataKey::InstructorTotalEarnings`, `DataKey::InstructorEarnings`, `DataKey::InstructorStats` — renewed only when earnings/stats are updated | Opened from #229 |
+| Medium | `DataKey::EnrollmentHistory` — renewed only on re-enroll / history append | Opened from #229 |
+| Medium | `DataKey::RefundRequest`, `DataKey::CourseWaitlist` — renewed only on write | Opened from #229 |
+| Medium | Arbitration case lists (`CourseArbitrationCases`, `StudentArbitrationCases`, `ArbitrationCaseKey`) — renewed only on append/escalate/resolve/timeout | Opened from #229 |
+| Low | Other persistent `DataKey2` records — written with the network default TTL unless the writer extends them | Opened from #229 |
+
 "Can expire" means the entry is archived by the network when its TTL runs out;
 it is not deleted and can be restored with `stellar contract restore`, but reads
 fail until it is. Long-lived records that matter to third parties (certificates,

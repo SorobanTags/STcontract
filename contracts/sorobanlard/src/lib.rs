@@ -7151,6 +7151,84 @@ impl SorobanLardContract {
             .get(&DataKey::Certificate(certificate_id.clone()))
     }
 
+    // ----------------------------------------------------------
+    // SECURITY AUDIT FINDINGS (#226, #227, #228, #229)
+    // ----------------------------------------------------------
+    //
+    // This block records the results of the four security review issues.
+    // It is documentation only and does not change contract behaviour.
+    // The full checklist lives in AUDIT_CHECKLIST.md; the summary below is
+    // kept next to the code so reviewers see it alongside the entrypoints.
+    //
+    // #226 — Authorization coverage of privileged entrypoints
+    //   Every state-mutating entrypoint calls `require_auth()` on each
+    //   caller address it trusts, then either `require_admin` (single
+    //   admin) or `require_multi_admin` (admin + secondary admin). The
+    //   authorized address for each entrypoint is:
+    //   - Admin only: approve_course, reject_course, mark_completed,
+    //     issue_certificate, revoke_certificate, bulk_revoke_course_certificates,
+    //     pause_platform, unpause_platform, add_approved_token,
+    //     remove_approved_token, set_token_btc_eth, update_default_fee,
+    //     update_max_courses_limit, block_student, unblock_student,
+    //     freeze_instructor, unfreeze_instructor, add_approver,
+    //     remove_approver, set_platform_enrollment_cap,
+    //     update_min_review_delay, update_min_completion_ledgers,
+    //     update_refund_window, get_platform_fee.
+    //   - Admin + Secondary Admin (multi-sig): withdraw_tokens,
+    //     archive_course, resolve_arbitration, transfer_admin,
+    //     update_treasury, set_admin_expiry, propose_upgrade,
+    //     upgrade_contract, cancel_upgrade, migrate.
+    //   - Instructor (own course): register_course, pause_course,
+    //     unpause_course, withdraw_earnings, update_content_hash,
+    //     transfer_course (co-approved by admin).
+    //   - Student (self): enroll, batch_enroll, re_enroll,
+    //     request_refund, join_waitlist, leave_waitlist,
+    //     escalate_to_arbitration.
+    //   - Permissionless (no auth, funds always go to the recorded
+    //     caller): claim_arbitration_timeout, claim_revocation_challenge.
+    //   - Treasury: passive recipient only; no entrypoint authorizes it.
+    //   Severity: Informational — no missing auth check found.
+    //
+    // #227 — Integer arithmetic in payment and refund splits
+    //   - `platform_amount = price * pct / 100` uses checked multiplication
+    //     and truncating division, so the remainder stays with the
+    //     instructor share (rounding favours the instructor and never
+    //     creates or loses a stroop).
+    //   - Risk surcharge and fee breakdown helpers use checked_mul /
+    //     checked_add / checked_sub and panic on overflow rather than
+    //     wrapping.
+    //   - Refund amounts are derived from the stored `amount_paid` and
+    //     the same fee split, so refunds cannot exceed what was paid.
+    //   - Instructor earnings updates use checked_add / checked_sub.
+    //   Severity: Informational — no unchecked overflow or rounding
+    //   direction issue found.
+    //
+    // #228 — Reentrancy surface of token transfers
+    //   - `enroll` / `re_enroll` / `batch_enroll`: Enrollment, earnings
+    //     credit, `total_earned` and counters are written before the
+    //     outbound treasury transfer; no state is mutated after the
+    //     external call.
+    //   - `withdraw_earnings`: earnings are debited before the token
+    //     transfer.
+    //   - `process_refund` / `archive_course`: refund flags and
+    //     enrollment status are updated before the refund transfer.
+    //   - `resolve_arbitration` / `claim_arbitration_timeout`: the case
+    //     status is updated before the fee transfer.
+    //   - `withdraw_tokens`: no state depends on the transfer.
+    //   Severity: Informational — state is updated before external calls.
+    //
+    // #229 — Storage TTL extension for persistent keys
+    //   - Every persistent write path calls `extend_persistent_ttl` (or
+    //     `persistent().extend_ttl`) after `set`.
+    //   - Critical read paths (`get_course`, `get_certificate`,
+    //     `verify_certificate`, enrollment lookups, arbitration case
+    //     reads) extend TTL on access.
+    //   - `get_certificate_internal` and `get_arbitration_case_internal`
+    //     are read-only helpers that intentionally do not extend TTL;
+    //     their public wrappers do.
+    //   Severity: Informational — no persistent key can expire
+    //   unexpectedly on a critical path.
+
     /// Complete a payment with a risk assessment.
     /// This is a helper that calculates the fee breakdown for a given
     /// payment and returns the `RiskFeeApplied` result.
