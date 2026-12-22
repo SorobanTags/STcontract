@@ -607,6 +607,24 @@ pub struct InstructorStats {
     pub total_certificates: u32,
 }
 
+/// Aggregate platform-wide statistics returned by `get_platform_stats`.
+///
+/// Derived from `CourseList` and each live `Course` record at call time.
+/// Archived or evicted course records are skipped, so the totals reflect
+/// only courses whose persistent storage entry is still present.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlatformStats {
+    /// Total number of course IDs in the on-chain catalog (includes all
+    /// statuses: Pending, Active, Paused, Archived, Rejected).
+    pub total_courses: u32,
+    /// Sum of `course.total_enrollments` across all reachable course records.
+    pub total_enrollments: u32,
+    /// Sum of `course.total_earned` across all reachable course records,
+    /// in stroops. Represents total gross revenue collected by the platform.
+    pub fees_collected: i128,
+}
+
 /// A single entry in an instructor's append-only withdrawal history.
 /// One record is written per successful `withdraw_earnings()` call.
 #[contracttype]
@@ -6002,6 +6020,68 @@ impl SorobanLardContract {
             .instance()
             .get::<DataKey, u32>(&DataKey::DefaultFee)
             .unwrap_or(20)
+    }
+
+    /// Return aggregate platform statistics: total courses registered,
+    /// total enrollments across all courses, and total gross fees collected.
+    ///
+    /// Totals are derived by iterating the on-chain `CourseList` and reading
+    /// each live `Course` record. Archived courses whose persistent entry has
+    /// been evicted are skipped; their contributions are not included.
+    ///
+    /// Emits a `platform_stats_queried` event so off-chain indexers can record
+    /// when the aggregate was last read.
+    ///
+    /// # Events
+    /// - Topic: `("platform_stats_queried",)` — Data: `(total_courses, total_enrollments, fees_collected)`
+    pub fn get_platform_stats(env: Env) -> PlatformStats {
+        let catalog: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseList)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total_courses = catalog.len();
+        let mut total_enrollments: u32 = 0;
+        let mut fees_collected: i128 = 0;
+
+        for i in 0..catalog.len() {
+            let course_id = catalog.get(i).unwrap();
+            // Try active courses first, then archived
+            let course_opt: Option<Course> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Course(course_id.clone()))
+                .or_else(|| {
+                    env.storage()
+                        .persistent()
+                        .get(&DataKey::ArchivedCourse(course_id.clone()))
+                });
+            if let Some(course) = course_opt {
+                total_enrollments = total_enrollments
+                    .checked_add(course.total_enrollments)
+                    .unwrap_or(u32::MAX);
+                fees_collected = fees_collected
+                    .checked_add(course.total_earned)
+                    .unwrap_or(i128::MAX);
+            }
+        }
+
+        let stats = PlatformStats {
+            total_courses,
+            total_enrollments,
+            fees_collected,
+        };
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "platform_stats_queried"),
+                total_courses,
+            ),
+            (total_enrollments, fees_collected),
+        );
+
+        stats
     }
 
     // ----------------------------------------------------------

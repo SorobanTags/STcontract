@@ -229,6 +229,30 @@ not mention yet.
 
 Run `make check-api` from `contracts/sorobanlard/` to run the same check locally.
 
+### WASM size budget
+
+The `wasm-build` CI job builds an optimized WASM artifact with
+`make optimize` and enforces a **256 KiB (262,144 byte) size limit**.
+If the optimized artifact exceeds that limit, the job fails with:
+
+```
+ERROR: sorobanlard.optimized.wasm exceeds 256 KiB limit
+```
+
+To check the size locally before pushing:
+
+```sh
+# From contracts/sorobanlard/
+make optimize
+stat -c%s target/wasm32v1-none/release/sorobanlard.optimized.wasm
+```
+
+The limit is enforced by the `Check optimized WASM size` step in
+`.github/workflows/ci.yml`. When adding significant new functionality,
+verify the optimized size stays under budget before opening a PR. If a
+PR genuinely needs more space, update the limit in the workflow and
+explain the increase in the PR description.
+
 ## Dependency advisories
 
 CI runs `cargo audit` against `Cargo.lock` on every push and pull request.
