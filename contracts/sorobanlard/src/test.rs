@@ -16385,3 +16385,239 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUE #258 — get_platform_stats aggregate query
+// ============================================================
+
+#[test]
+fn test_get_platform_stats_empty_platform() {
+    // Before any courses are registered, all counters must be zero.
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let stats = client.get_platform_stats();
+    assert_eq!(stats.total_courses, 0);
+    assert_eq!(stats.total_enrollments, 0);
+    assert_eq!(stats.fees_collected, 0);
+}
+
+#[test]
+fn test_get_platform_stats_reflects_courses_and_enrollments() {
+    // After registering two courses and enrolling students, the stats must
+    // reflect the accumulated totals.
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let price: i128 = 1_000_000_000; // 100 USDC
+
+    register_and_approve_course(&env, &client, &token_id, &admin, &instructor, "STATS-C1", price);
+    register_and_approve_course(&env, &client, &token_id, &admin, &instructor, "STATS-C2", price);
+
+    let cid1 = String::from_str(&env, "STATS-C1");
+    let cid2 = String::from_str(&env, "STATS-C2");
+
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&s1, &(price * 2));
+    token::StellarAssetClient::new(&env, &token_id).mint(&s2, &(price * 2));
+
+    client.enroll(&s1, &cid1);
+    client.enroll(&s2, &cid1);
+    client.enroll(&s1, &cid2);
+
+    let stats = client.get_platform_stats();
+    assert_eq!(stats.total_courses, 2);
+    assert_eq!(stats.total_enrollments, 3);
+    // fees_collected == sum of total_earned across courses == 3 enrollments × price
+    assert_eq!(stats.fees_collected, price * 3);
+}
+
+// ============================================================
+// ISSUE #279 — mainnet_init_preflight success and failure paths
+// ============================================================
+
+#[test]
+fn test_mainnet_init_preflight_success() {
+    let (env, contract_id) = setup_uninitialized();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_id);
+
+    // All distinct, valid addresses and at least one approved token — must return true.
+    let result = client.mainnet_init_preflight(&admin, &sec_admin, &treasury, &tokens);
+    assert!(result);
+}
+
+#[test]
+#[should_panic(expected = "admin cannot be the contract address")]
+fn test_mainnet_init_preflight_fails_when_admin_is_contract() {
+    let (env, contract_id) = setup_uninitialized();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_id);
+
+    // admin == contract_address must be rejected
+    client.mainnet_init_preflight(&contract_id, &sec_admin, &treasury, &tokens);
+}
+
+#[test]
+#[should_panic(expected = "secondary_admin cannot be the contract address")]
+fn test_mainnet_init_preflight_fails_when_secondary_admin_is_contract() {
+    let (env, contract_id) = setup_uninitialized();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_id);
+
+    client.mainnet_init_preflight(&admin, &contract_id, &treasury, &tokens);
+}
+
+#[test]
+#[should_panic(expected = "treasury cannot be the contract address")]
+fn test_mainnet_init_preflight_fails_when_treasury_is_contract() {
+    let (env, contract_id) = setup_uninitialized();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_id);
+
+    client.mainnet_init_preflight(&admin, &sec_admin, &contract_id, &tokens);
+}
+
+#[test]
+#[should_panic(expected = "privileged addresses must be distinct")]
+fn test_mainnet_init_preflight_fails_when_admin_equals_treasury() {
+    let (env, contract_id) = setup_uninitialized();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(token_id);
+
+    // admin == treasury — must be rejected with the "distinct" message
+    client.mainnet_init_preflight(&admin, &sec_admin, &admin, &tokens);
+}
+
+#[test]
+#[should_panic(expected = "at least one approved token is required")]
+fn test_mainnet_init_preflight_fails_when_tokens_empty() {
+    let (env, contract_id) = setup_uninitialized();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let tokens = soroban_sdk::Vec::new(&env);
+
+    client.mainnet_init_preflight(&admin, &sec_admin, &treasury, &tokens);
+}
+
+// ============================================================
+// ISSUE #281 — get_effective_fee_for_payment never exceeds payment
+// ============================================================
+
+#[test]
+fn test_get_effective_fee_for_payment_success_path() {
+    // Standard case: 20% default fee applied to a normal payment.
+    // The resulting platform_fee must be exactly 20% of the payment
+    // and must not exceed the payment amount.
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let payment: i128 = 1_000_000_000; // 100 USDC
+
+    let result = client.get_effective_fee_for_payment(&student, &token_id, &payment);
+
+    // With the default 20% fee (2000 bps) and no risk surcharge the fee is
+    // exactly payment * 2000 / 10000 = payment / 5.
+    assert_eq!(result.base_fee_bps, 2000);
+    assert_eq!(result.risk_surcharge_bps, 0);
+    assert_eq!(result.effective_fee_bps, 2000);
+    assert_eq!(result.platform_fee, payment / 5);
+    // Core invariant: fee never exceeds the payment.
+    assert!(result.platform_fee <= payment);
+    assert!(result.platform_fee >= 0);
+}
+
+#[test]
+fn test_get_effective_fee_for_payment_zero_payment_returns_zero_fee() {
+    // Edge case: a free course (payment_amount = 0) must produce a zero fee.
+    // This is the documented "failure path" — no fee is deducted at all.
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+
+    let result = client.get_effective_fee_for_payment(&student, &token_id, &0i128);
+
+    assert_eq!(result.platform_fee, 0);
+    // Fee never exceeds payment even when payment is zero.
+    assert!(result.platform_fee <= 0i128);
+}
+
+#[test]
+fn test_get_effective_fee_for_payment_capped_at_payment_with_max_fee_config() {
+    // Adversarial case: 100% base fee (10000 bps) plus maximum risk surcharges.
+    // The platform_fee must be capped at the payment amount — it can equal but
+    // must not exceed payment_amount.
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Set 100% base fee
+    client.set_fee_config(&admin, &token_id, &10_000u32);
+
+    // Enable risk pricing with surcharges that would overflow without the cap
+    client.set_risk_config_enabled(&admin, &true);
+    client.set_risk_fee_config(&admin, &10_000u32, &0i128, &10_000u32, &10_000u32);
+
+    let student = Address::generate(&env);
+    let payment: i128 = 500_000_000;
+
+    let result = client.get_effective_fee_for_payment(&student, &token_id, &payment);
+
+    // effective_fee_bps is capped at 10_000 (100%)
+    assert!(result.effective_fee_bps <= 10_000);
+    // platform_fee must never exceed the payment
+    assert!(result.platform_fee <= payment);
+    assert!(result.platform_fee >= 0);
+}
