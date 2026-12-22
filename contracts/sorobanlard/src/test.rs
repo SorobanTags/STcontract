@@ -16385,3 +16385,289 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// TESTS FOR ISSUES #280, #282, #278, #275
+// ============================================================
+
+/// Test for Issue #280: Verify that set_risk_fee_config validates that
+/// large_payment_threshold cannot be negative.
+#[test]
+#[should_panic(expected = "large_payment_threshold cannot be negative")]
+fn test_set_risk_fee_config_validates_threshold_non_negative() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Attempt to set risk fee config with negative threshold - should panic
+    client.set_risk_fee_config(
+        &admin,
+        &100u32,  // large_payment_surcharge_bps
+        &-1i128,  // large_payment_threshold (NEGATIVE)
+        &50u32,   // new_customer_surcharge_bps
+        &75u32,   // btc_eth_surcharge_bps
+    );
+}
+
+/// Test for Issue #280: Verify that set_risk_fee_config emits an event
+/// with all configuration parameters.
+#[test]
+fn test_set_risk_fee_config_emits_event_with_all_parameters() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let large_payment_surcharge = 200u32; // 2%
+    let large_payment_threshold = 1_000_000_000_000i128; // $100k
+    let new_customer_surcharge = 150u32; // 1.5%
+    let btc_eth_surcharge = 300u32; // 3%
+
+    // Set risk fee config
+    client.set_risk_fee_config(
+        &admin,
+        &large_payment_surcharge,
+        &large_payment_threshold,
+        &new_customer_surcharge,
+        &btc_eth_surcharge,
+    );
+
+    // Verify the config was stored correctly
+    let config = client.get_risk_fee_config();
+    assert_eq!(config.large_payment_surcharge_bps, large_payment_surcharge);
+    assert_eq!(config.large_payment_threshold, large_payment_threshold);
+    assert_eq!(config.new_customer_surcharge_bps, new_customer_surcharge);
+    assert_eq!(config.btc_eth_surcharge_bps, btc_eth_surcharge);
+
+    // Verify risk_fee_config_updated event was emitted
+    let events = env.events().all();
+    let config_event = events.iter().find(|e| {
+        if let Ok(topics) = e.topics.try_into_val(&env) {
+            let topics: soroban_sdk::Vec<Val> = topics;
+            if topics.len() >= 2 {
+                if let Ok(symbol) = topics.get(0).unwrap().try_into_val(&env) {
+                    let symbol: Symbol = symbol;
+                    return symbol == Symbol::new(&env, "risk_fee_config_updated");
+                }
+            }
+        }
+        false
+    });
+
+    assert!(
+        config_event.is_some(),
+        "risk_fee_config_updated event should be emitted"
+    );
+}
+
+/// Test for Issue #282: Verify that update_content_hash emits an event
+/// and updates the course record with the new hash.
+#[test]
+fn test_update_content_hash_emits_event_and_updates_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-CONTENT-HASH-TEST");
+    let initial_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let new_hash = BytesN::from_array(&env, &[2u8; 32]);
+
+    // Register and approve course with initial hash
+    client.register_course(
+        &instructor,
+        &course_id,
+        &100_000_000, // 1 USDC
+        &token_id,
+        &0u32,
+        &None,
+        &initial_hash,
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.approve_course(&admin, &course_id);
+
+    // Verify initial hash
+    let course_before = client.get_course(&course_id).unwrap();
+    assert_eq!(course_before.content_hash, initial_hash);
+
+    // Update content hash
+    client.update_content_hash(&instructor, &course_id, &new_hash);
+
+    // Verify hash was updated
+    let course_after = client.get_course(&course_id).unwrap();
+    assert_eq!(course_after.content_hash, new_hash);
+    assert!(
+        course_after.last_updated_ledger >= course_before.last_updated_ledger,
+        "last_updated_ledger should be updated"
+    );
+
+    // Verify content_hash_updated event was emitted
+    let events = env.events().all();
+    let hash_event = events.iter().find(|e| {
+        if let Ok(topics) = e.topics.try_into_val(&env) {
+            let topics: soroban_sdk::Vec<Val> = topics;
+            if topics.len() >= 2 {
+                if let Ok(symbol) = topics.get(0).unwrap().try_into_val(&env) {
+                    let symbol: Symbol = symbol;
+                    return symbol == Symbol::new(&env, "content_hash_updated");
+                }
+            }
+        }
+        false
+    });
+
+    assert!(
+        hash_event.is_some(),
+        "content_hash_updated event should be emitted"
+    );
+}
+
+/// Test for Issue #278: Verify that set_high_value_course_threshold
+/// properly stores and retrieves the threshold value.
+#[test]
+fn test_set_high_value_course_threshold_stores_and_retrieves_value() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Initially, no threshold should be set
+    let initial_threshold = client.get_high_value_course_threshold();
+    assert!(
+        initial_threshold.is_none(),
+        "threshold should be None when not set"
+    );
+
+    // Set a high-value course threshold
+    let threshold_value = 10_000_000_000i128; // $1000 USDC
+    client.set_high_value_course_threshold(&admin, &threshold_value);
+
+    // Verify threshold was stored correctly
+    let stored_threshold = client.get_high_value_course_threshold();
+    assert!(stored_threshold.is_some(), "threshold should be set");
+    assert_eq!(
+        stored_threshold.unwrap(),
+        threshold_value,
+        "stored threshold should match the value that was set"
+    );
+
+    // Update the threshold to a different value
+    let new_threshold_value = 50_000_000_000i128; // $5000 USDC
+    client.set_high_value_course_threshold(&admin, &new_threshold_value);
+
+    // Verify the updated threshold
+    let updated_threshold = client.get_high_value_course_threshold();
+    assert_eq!(
+        updated_threshold.unwrap(),
+        new_threshold_value,
+        "threshold should be updated to new value"
+    );
+}
+
+/// Test for Issue #275: Verify that transfer_course correctly moves
+/// course ownership and updates instructor course counts, while preserving
+/// existing enrollments and earnings.
+#[test]
+fn test_transfer_course_moves_earnings_to_new_instructor() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let course_price: i128 = 100_000_000; // 1 USDC
+    let course_id = String::from_str(&env, "COURSE-TRANSFER-TEST");
+
+    // Register and approve course with original instructor
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TRANSFER-TEST",
+        course_price,
+    );
+
+    // Enroll a student to generate earnings for the original instructor
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id);
+
+    // Calculate expected earnings (80% goes to instructor after 20% platform fee)
+    let platform_share = (course_price * 20) / 100;
+    let instructor_share = course_price - platform_share;
+
+    // Verify original instructor has earnings
+    let original_earnings = client.get_instructor_earnings(&instructor, &token_id);
+    assert_eq!(
+        original_earnings, instructor_share,
+        "original instructor should have earnings from enrollment"
+    );
+
+    // Verify original instructor course count
+    let original_count_before = client.get_instructor_course_count(&instructor);
+    assert_eq!(original_count_before, 1, "original instructor should have 1 course");
+
+    // Create a new instructor
+    let new_instructor = Address::generate(&env);
+
+    // Verify new instructor starts with no courses
+    let new_count_before = client.get_instructor_course_count(&new_instructor);
+    assert_eq!(new_count_before, 0, "new instructor should have 0 courses initially");
+
+    // Transfer the course to the new instructor
+    client.transfer_course(&instructor, &admin, &course_id, &new_instructor);
+
+    // Verify course ownership changed
+    let course_after = client.get_course(&course_id).unwrap();
+    assert_eq!(
+        course_after.instructor, new_instructor,
+        "course instructor should be updated to new instructor"
+    );
+
+    // Verify original instructor's earnings are unchanged
+    // (earnings don't transfer, they stay with the original instructor)
+    let original_earnings_after = client.get_instructor_earnings(&instructor, &token_id);
+    assert_eq!(
+        original_earnings_after, instructor_share,
+        "original instructor should retain their earnings after transfer"
+    );
+
+    // Verify new instructor has no earnings yet (hasn't received any enrollments)
+    let new_earnings = client.get_instructor_earnings(&new_instructor, &token_id);
+    assert_eq!(
+        new_earnings, 0,
+        "new instructor should have no earnings yet"
+    );
+
+    // Verify instructor course counts updated
+    let original_count_after = client.get_instructor_course_count(&instructor);
+    let new_count_after = client.get_instructor_course_count(&new_instructor);
+    
+    assert_eq!(
+        original_count_after, 0,
+        "original instructor course count should be decremented"
+    );
+    assert_eq!(
+        new_count_after, 1,
+        "new instructor course count should be incremented"
+    );
+
+    // Verify existing enrollment still exists and is valid
+    let enrollment = client.get_enrollment(&student, &student, &course_id);
+    assert!(
+        enrollment.is_some(),
+        "existing enrollment should remain valid after transfer"
+    );
+
+    // Enroll a new student to verify earnings go to the new instructor
+    let student2 = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student2, &100_000_000_000);
+    client.enroll(&student2, &course_id);
+
+    // Verify new instructor now has earnings from the second enrollment
+    let new_earnings_after = client.get_instructor_earnings(&new_instructor, &token_id);
+    assert_eq!(
+        new_earnings_after, instructor_share,
+        "new instructor should receive earnings from new enrollments"
+    );
+
+    // Original instructor's earnings should still be unchanged
+    let original_earnings_final = client.get_instructor_earnings(&instructor, &token_id);
+    assert_eq!(
+        original_earnings_final, instructor_share,
+        "original instructor earnings should not change after new enrollments"
+    );
+}
