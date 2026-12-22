@@ -16385,3 +16385,109 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// LIST_COURSES BENCHMARKS
+// ============================================================
+
+#[test]
+fn benchmark_list_courses_10_items() {
+    const COURSE_COUNT: u32 = 10;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Register and approve multiple courses
+    for i in 0..COURSE_COUNT {
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            &format!("COURSE-LIST-BENCH-{i:02}"),
+            100_000_000,
+        );
+    }
+
+    let cpu_before = env.cost_estimate().budget().cpu_instruction_cost();
+    let memory_before = env.cost_estimate().budget().memory_bytes_cost();
+
+    let courses = client.list_courses(&0u32, &10u32);
+
+    let cpu_cost = env.cost_estimate().budget().cpu_instruction_cost() - cpu_before;
+    let memory_cost = env.cost_estimate().budget().memory_bytes_cost() - memory_before;
+
+    assert_eq!(courses.len(), COURSE_COUNT as usize);
+    std::println!(
+        "list courses benchmark ({COURSE_COUNT} items): {cpu_cost} CPU instructions, {memory_cost} memory bytes"
+    );
+}
+
+#[test]
+fn benchmark_list_courses_50_items() {
+    const COURSE_COUNT: u32 = 50;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Register and approve multiple courses
+    for i in 0..COURSE_COUNT {
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            &format!("COURSE-LIST-BENCH-{i:02}"),
+            100_000_000,
+        );
+    }
+
+    let cpu_before = env.cost_estimate().budget().cpu_instruction_cost();
+    let memory_before = env.cost_estimate().budget().memory_bytes_cost();
+
+    let courses = client.list_courses(&0u32, &50u32);
+
+    let cpu_cost = env.cost_estimate().budget().cpu_instruction_cost() - cpu_before;
+    let memory_cost = env.cost_estimate().budget().memory_bytes_cost() - memory_before;
+
+    assert_eq!(courses.len(), COURSE_COUNT as usize);
+    std::println!(
+        "list courses benchmark ({COURSE_COUNT} items): {cpu_cost} CPU instructions, {memory_cost} memory bytes"
+    );
+}
+
+#[test]
+fn benchmark_list_courses_100_items() {
+    const COURSE_COUNT: u32 = 100;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Register and approve multiple courses
+    for i in 0..COURSE_COUNT {
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            &format!("COURSE-LIST-BENCH-{i:02}"),
+            100_000_000,
+        );
+    }
+
+    let cpu_before = env.cost_estimate().budget().cpu_instruction_cost();
+    let memory_before = env.cost_estimate().budget().memory_bytes_cost();
+
+    let courses = client.list_courses(&0u32, &100u32);
+
+    let cpu_cost = env.cost_estimate().budget().cpu_instruction_cost() - cpu_before;
+    let memory_cost = env.cost_estimate().budget().memory_bytes_cost() - memory_before;
+
+    assert_eq!(courses.len(), COURSE_COUNT as usize);
+    std::println!(
+        "list courses benchmark ({COURSE_COUNT} items): {cpu_cost} CPU instructions, {memory_cost} memory bytes"
+    );
+}

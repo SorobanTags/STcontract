@@ -1,0 +1,40 @@
+{
+  "benchmarks": [
+    {
+      "name": "benchmark_list_courses_10_items",
+      "description": "List 10 courses from catalog",
+      "baseline": {
+        "cpu_instructions": 500000,
+        "memory_bytes": 50000
+      },
+      "tolerance_percent": 10
+    },
+    {
+      "name": "benchmark_list_courses_50_items",
+      "description": "List 50 courses from catalog",
+      "baseline": {
+        "cpu_instructions": 1200000,
+        "memory_bytes": 150000
+      },
+      "tolerance_percent": 10
+    },
+    {
+      "name": "benchmark_list_courses_100_items",
+      "description": "List 100 courses from catalog",
+      "baseline": {
+        "cpu_instructions": 2000000,
+        "memory_bytes": 300000
+      },
+      "tolerance_percent": 10
+    },
+    {
+      "name": "benchmark_bulk_revoke_course_certificates_100_items",
+      "description": "Bulk revoke 100 certificates for a course",
+      "baseline": {
+        "cpu_instructions": 3500000,
+        "memory_bytes": 500000
+      },
+      "tolerance_percent": 10
+    }
+  ]
+}

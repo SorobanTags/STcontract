@@ -17,9 +17,20 @@ jobs:
         with:
           toolchain: stable
       - name: Run unit tests (excluding property-based suite)
-        run: cargo test --workspace -- --skip proptests
+        run: cargo test --workspace -- --skip proptests --nocapture > /tmp/test_output.txt 2>&1
         env:
           RUST_BACKTRACE: 1
+      - name: Check benchmark regressions
+        if: always()
+        run: |
+          python3 scripts/benchmark_checker.py /tmp/test_output.txt \
+            contracts/sorobanlard/test_snapshots/benchmarks_baseline.json
+      - name: Upload test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: /tmp/test_output.txt
 
   clippy:
     name: Clippy
