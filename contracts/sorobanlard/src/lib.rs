@@ -3655,19 +3655,48 @@ impl SorobanLardContract {
         );
     }
 
-    /// Returns the ordered, append-only list of past withdrawals for an
-    /// (instructor, token) pair. The list is written only by `withdraw_earnings`
+    /// Returns a bounded page of the ordered, append-only withdrawal history for
+    /// an (instructor, token) pair. The list is written only by `withdraw_earnings`
     /// and there is no mutation endpoint, so callers can rely on it being an
     /// accurate audit trail.
+    ///
+    /// # Arguments
+    /// - `instructor` — the instructor whose history to read
+    /// - `token`      — the token contract address
+    /// - `offset`     — zero-based index of the first record to return
+    /// - `limit`      — maximum number of records to return; clamped to
+    ///                  `MAX_PAGE_SIZE`. Pass `MAX_PAGE_SIZE` to get the
+    ///                  largest allowed page.
+    ///
+    /// # Events
+    /// None — this is a read-only query.
+    ///
+    /// # Errors
+    /// None — returns an empty list when the instructor has no recorded
+    /// withdrawals or when `offset` is past the end of the list.
     pub fn get_withdrawal_history(
         env: Env,
         instructor: Address,
         token: Address,
+        offset: u32,
+        limit: u32,
     ) -> Vec<WithdrawalRecord> {
-        env.storage()
+        let all: Vec<WithdrawalRecord> = env
+            .storage()
             .persistent()
             .get(&DataKey2::WithdrawalHistory(instructor, token))
-            .unwrap_or_else(|| Vec::new(&env))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = all.len();
+        let start = offset.min(total);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        page
     }
 
     /// Get accumulated earnings for an instructor and token pair
@@ -5380,16 +5409,46 @@ impl SorobanLardContract {
             .unwrap_or(0)
     }
 
-    /// Get the ordered list of course IDs an instructor has registered.
-    /// The list is append-only: pausing, unpausing, or archiving a course
-    /// changes only its `Course.status` and never removes it from this
+    /// Get a bounded page of the ordered list of course IDs an instructor has
+    /// registered. The list is append-only: pausing, unpausing, or archiving a
+    /// course changes only its `Course.status` and never removes it from this
     /// list, so it always reflects every course the instructor has ever
     /// registered.
-    pub fn get_courses_by_instructor(env: Env, instructor: Address) -> Vec<String> {
-        env.storage()
+    ///
+    /// # Arguments
+    /// - `instructor` — the instructor whose course list to read
+    /// - `offset`     — zero-based index of the first entry to return
+    /// - `limit`      — maximum number of entries to return; clamped to
+    ///                  `MAX_PAGE_SIZE`
+    ///
+    /// # Events
+    /// None — this is a read-only query.
+    ///
+    /// # Errors
+    /// None — returns an empty list for an unknown instructor or when
+    /// `offset` is past the end.
+    pub fn get_courses_by_instructor(
+        env: Env,
+        instructor: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let all: Vec<String> = env
+            .storage()
             .persistent()
             .get(&DataKey::InstructorCourseList(instructor))
-            .unwrap_or_else(|| Vec::new(&env))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = all.len();
+        let start = offset.min(total);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        page
     }
 
     /// Get an instructor's on-chain reputation stats — total students
@@ -5410,19 +5469,50 @@ impl SorobanLardContract {
             })
     }
 
-    /// Get the global list of all instructors who have registered courses.
-    /// Admin-only to prevent potential privacy concerns with exposing the full
-    /// instructor list.
+    /// Get a bounded page of the global list of instructors who have registered
+    /// courses. Admin-only to prevent potential privacy concerns with exposing
+    /// the full instructor list.
     ///
-    /// Returns an empty list if no instructors have registered yet.
-    pub fn get_all_instructors(env: Env, admin: Address) -> Vec<Address> {
+    /// # Arguments
+    /// - `admin`  — must match the stored admin address
+    /// - `offset` — zero-based index of the first address to return
+    /// - `limit`  — maximum number of addresses to return; clamped to
+    ///              `MAX_PAGE_SIZE`
+    ///
+    /// # Events
+    /// None — this is a read-only query.
+    ///
+    /// # Errors
+    /// - Panics with `"unauthorized: get_all_instructors"` when `admin` is
+    ///   not the stored admin address.
+    ///
+    /// Returns an empty list if no instructors have registered yet or when
+    /// `offset` is past the end.
+    pub fn get_all_instructors(
+        env: Env,
+        admin: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<Address> {
         admin.require_auth();
         Self::require_admin(&env, &admin, "get_all_instructors");
 
-        env.storage()
+        let all: Vec<Address> = env
+            .storage()
             .persistent()
             .get(&DataKey::InstructorRegistry)
-            .unwrap_or_else(|| Vec::new(&env))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = all.len();
+        let start = offset.min(total);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        page
     }
 
     /// Get the total number of registered instructors.
@@ -5817,13 +5907,33 @@ impl SorobanLardContract {
 
     /// Get archived enrollment records for a student/course pair. Entries are
     /// appended by `re_enroll()` and when an enrollment is archived as refunded;
-    /// each entry retains the full `Enrollment` record. Access follows the same
-    /// rules as `get_enrollment`.
+    /// Returns a bounded page of the enrollment history for a (student,
+    /// course_id) pair. Each entry is a full `Enrollment` snapshot archived by
+    /// `re_enroll()` or a refund operation. Access rules match `get_enrollment`:
+    /// the caller must be the student, the admin, or the course instructor.
+    ///
+    /// # Arguments
+    /// - `caller`    — authenticated caller (student, admin, or course instructor)
+    /// - `student`   — student whose history to read
+    /// - `course_id` — the course to query
+    /// - `offset`    — zero-based index of the first record to return
+    /// - `limit`     — maximum number of records to return; clamped to
+    ///                 `MAX_PAGE_SIZE`
+    ///
+    /// # Events
+    /// None — this is a read-only query.
+    ///
+    /// # Errors
+    /// - Panics with `"course not found"` when `course_id` has no record.
+    /// - Panics with `"unauthorized"` when `caller` is none of: the student,
+    ///   the admin, or the course instructor.
     pub fn get_enrollment_history(
         env: Env,
         caller: Address,
         student: Address,
         course_id: String,
+        offset: u32,
+        limit: u32,
     ) -> Vec<Enrollment> {
         caller.require_auth();
         let is_admin = Self::is_admin(&env, &caller);
@@ -5835,10 +5945,22 @@ impl SorobanLardContract {
             panic!("unauthorized");
         }
 
-        env.storage()
+        let all: Vec<Enrollment> = env
+            .storage()
             .persistent()
             .get(&DataKey::EnrollmentHistory(student, course_id))
-            .unwrap_or_else(|| Vec::new(&env))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = all.len();
+        let start = offset.min(total);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        page
     }
 
     /// Get a certificate by ID.
@@ -5864,16 +5986,47 @@ impl SorobanLardContract {
         cert
     }
 
-    /// List every certificate ID issued for a course, in issuance order.
+    /// Returns a bounded page of the certificate IDs issued for a course, in
+    /// issuance order.
     ///
-    /// Populated by `issue_certificate` as an append-only index and consumed by
-    /// `bulk_revoke_course_certificates()`. Returns an empty list for a course
-    /// with no issued certificates.
-    pub fn get_course_certificates(env: Env, course_id: String) -> Vec<String> {
-        env.storage()
+    /// Populated by `issue_certificate` as an append-only index. Use the
+    /// paginated `bulk_revoke_certificates_paged` to revoke certificates in
+    /// batches; this function is the read-only counterpart.
+    ///
+    /// # Arguments
+    /// - `course_id` — the course to query
+    /// - `offset`    — zero-based index of the first certificate ID to return
+    /// - `limit`     — maximum number of IDs to return; clamped to
+    ///                 `MAX_PAGE_SIZE`
+    ///
+    /// # Events
+    /// None — this is a read-only query.
+    ///
+    /// # Errors
+    /// None — returns an empty list for a course with no issued certificates
+    /// or when `offset` is past the end.
+    pub fn get_course_certificates(
+        env: Env,
+        course_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let all: Vec<String> = env
+            .storage()
             .persistent()
             .get(&DataKey::CourseCertificates(course_id))
-            .unwrap_or_else(|| Vec::new(&env))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = all.len();
+        let start = offset.min(total);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        page
     }
 
     /// Check whether a student is enrolled in a course
@@ -7286,16 +7439,45 @@ impl SorobanLardContract {
         );
     }
 
-    /// Get the waitlist for a course.
+    /// Returns a bounded page of the waitlist for a course.
+    ///
+    /// The list is ordered by join time (first element = next student to be
+    /// promoted). Returns `None` when no waitlist has been created for the
+    /// course, or an empty page when `offset` is past the end.
     ///
     /// # Arguments
-    /// - `course_id` — the course to get waitlist for
+    /// - `course_id` — the course to query
+    /// - `offset`    — zero-based index of the first address to return
+    /// - `limit`     — maximum number of addresses to return; clamped to
+    ///                 `MAX_PAGE_SIZE`
     ///
-    /// # Returns
-    /// Ordered list of student addresses on the waitlist (first = next to be promoted)
-    pub fn get_waitlist(env: Env, course_id: String) -> Option<Vec<Address>> {
+    /// # Events
+    /// None — this is a read-only query.
+    ///
+    /// # Errors
+    /// None — returns `None` when no waitlist exists.
+    pub fn get_waitlist(
+        env: Env,
+        course_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Option<Vec<Address>> {
         let waitlist_key = DataKey::CourseWaitlist(course_id);
-        env.storage().persistent().get(&waitlist_key)
+        let all: Vec<Address> = match env.storage().persistent().get(&waitlist_key) {
+            Some(v) => v,
+            None => return None,
+        };
+
+        let total = all.len();
+        let start = offset.min(total);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        Some(page)
     }
 
     /// Internal helper to promote the first waitlisted student to enrolled status

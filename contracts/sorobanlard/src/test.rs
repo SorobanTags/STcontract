@@ -1901,7 +1901,7 @@ fn test_certificate_still_valid_after_course_archival() {
 
     // Certificate is valid before archival.
     assert!(client.verify_certificate(&cert_id));
-    assert_eq!(client.get_course_certificates(&course_id).len(), 1);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 1);
 
     // mark_completed already decremented active_enrollments to 0, so the
     // course can be archived without any student refunds.
@@ -1927,9 +1927,9 @@ fn test_certificate_still_valid_after_course_archival() {
     assert_eq!(cert.revocation_reason, None);
 
     // The certificate index is preserved — archival does not prune it.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 1);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 1);
     assert_eq!(
-        client.get_course_certificates(&course_id).get(0).unwrap(),
+        client.get_course_certificates(&course_id, 0, 50).get(0).unwrap(),
         cert_id
     );
 }
@@ -1968,7 +1968,7 @@ fn test_multiple_certificates_survive_archival_independently() {
         );
     }
 
-    assert_eq!(client.get_course_certificates(&course_id).len(), 3);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 3);
 
     // All three students completed, so active_enrollments is 0.
     client.pause_course(&admin, &course_id);
@@ -1993,7 +1993,7 @@ fn test_multiple_certificates_survive_archival_independently() {
     }
 
     // The index is intact and still lists every issued certificate.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 3);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 3);
 }
 
 #[test]
@@ -4804,7 +4804,7 @@ fn test_re_enroll_history_preserves_original_payment_split() {
     client.mark_completed(&admin, &student, &course_id, &None);
     client.re_enroll(&student, &course_id);
 
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client.get_enrollment_history(&student, &student, &course_id, 0, 50);
     assert_eq!(history.len(), 1);
     let archived = history.get(0).unwrap();
     assert_eq!(archived.platform_amount, platform_transferred);
@@ -4859,7 +4859,7 @@ fn test_re_enroll_archives_original_completion_and_certificate() {
     assert!(!cert.revoked);
 
     // The original completed enrollment was archived, not lost
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client.get_enrollment_history(&student, &student, &course_id, 0, 50);
     assert_eq!(history.len(), 1);
     let archived = history.get(0).unwrap();
     assert!(archived.completed);
@@ -5159,7 +5159,7 @@ fn test_re_enroll_multiple_times_accumulates_history() {
     );
     assert_eq!(
         client
-            .get_enrollment_history(&student, &student, &course_id)
+            .get_enrollment_history(&student, &student, &course_id, 0, 50)
             .len(),
         0
     );
@@ -5175,13 +5175,13 @@ fn test_re_enroll_multiple_times_accumulates_history() {
     );
     assert_eq!(
         client
-            .get_enrollment_history(&student, &student, &course_id)
+            .get_enrollment_history(&student, &student, &course_id, 0, 50)
             .len(),
         1
     );
     client.re_enroll(&student, &course_id);
 
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client.get_enrollment_history(&student, &student, &course_id, 0, 50);
     assert_eq!(history.len(), 2);
     assert!(history.get(0).unwrap().completed);
     assert!(history.get(1).unwrap().completed);
@@ -5218,7 +5218,7 @@ fn test_get_enrollment_history_unauthorized_access() {
     client.re_enroll(&student, &course_id);
 
     // A random address must not be able to read the history
-    client.get_enrollment_history(&random_user, &student, &course_id);
+    client.get_enrollment_history(&random_user, &student, &course_id, 0, 50);
 }
 
 #[test]
@@ -5610,7 +5610,7 @@ fn test_get_courses_by_instructor_accurate_after_registration_pause_and_archival
         &soroban_sdk::Vec::new(&env),
     );
 
-    let list = client.get_courses_by_instructor(&instructor);
+    let list = client.get_courses_by_instructor(&instructor, 0, 50);
     assert_eq!(list.len(), 2);
     assert_eq!(
         list.get(0).unwrap(),
@@ -5621,7 +5621,7 @@ fn test_get_courses_by_instructor_accurate_after_registration_pause_and_archival
         String::from_str(&env, "COURSE-INSTR-LIST-2")
     );
 
-    let other_list = client.get_courses_by_instructor(&other_instructor);
+    let other_list = client.get_courses_by_instructor(&other_instructor, 0, 50);
     assert_eq!(other_list.len(), 1);
 
     // Pausing a course must not change the instructor's course list.
@@ -5631,14 +5631,14 @@ fn test_get_courses_by_instructor_accurate_after_registration_pause_and_archival
     let course_id_1 = String::from_str(&env, "COURSE-INSTR-LIST-1");
     client.approve_course(&admin, &course_id_1);
     client.pause_course(&instructor, &course_id_1);
-    let list_after_pause = client.get_courses_by_instructor(&instructor);
+    let list_after_pause = client.get_courses_by_instructor(&instructor, 0, 50);
     assert_eq!(list_after_pause.len(), 2);
     assert_eq!(list_after_pause.get(0).unwrap(), course_id_1);
 
     // Archiving a course (must be paused, no active enrollments) must not
     // remove it from the instructor's course list either.
     client.archive_course(&admin, &sec_admin, &course_id_1, &None);
-    let list_after_archive = client.get_courses_by_instructor(&instructor);
+    let list_after_archive = client.get_courses_by_instructor(&instructor, 0, 50);
     assert_eq!(list_after_archive.len(), 2);
     assert_eq!(list_after_archive.get(0).unwrap(), course_id_1);
     assert_eq!(
@@ -5653,7 +5653,7 @@ fn test_get_courses_by_instructor_empty_for_unknown_instructor() {
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
     let unknown = Address::generate(&env);
-    let list = client.get_courses_by_instructor(&unknown);
+    let list = client.get_courses_by_instructor(&unknown, 0, 50);
     assert_eq!(list.len(), 0);
 }
 
@@ -10697,9 +10697,9 @@ fn test_bulk_revoke_course_certificates_single_certificate() {
     );
 
     // The course now indexes its one issued certificate.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 1);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 1);
     assert_eq!(
-        client.get_course_certificates(&course_id).get(0).unwrap(),
+        client.get_course_certificates(&course_id, 0, 50).get(0).unwrap(),
         cert_id
     );
 
@@ -10764,7 +10764,7 @@ fn test_bulk_revoke_course_certificates_revokes_five_certificates() {
         );
     }
 
-    assert_eq!(client.get_course_certificates(&course_id).len(), 5);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 5);
 
     let revoked_count = client.bulk_revoke_course_certificates(&admin, &course_id);
     assert_eq!(revoked_count, 5);
@@ -10788,7 +10788,7 @@ fn test_bulk_revoke_course_certificates_revokes_five_certificates() {
 
     // ...and the index itself is append-only: bulk revocation never drops the
     // certificate IDs, so a second call can still enumerate the cohort.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 5);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 5);
 
     // A retry is safe and reports zero newly-revoked certificates.
     assert_eq!(
@@ -10798,7 +10798,7 @@ fn test_bulk_revoke_course_certificates_revokes_five_certificates() {
 
     // The whole cohort is still verifiable during the challenge period and
     // expires together once it passes.
-    let indexed = client.get_course_certificates(&course_id);
+    let indexed = client.get_course_certificates(&course_id, 0, 50);
     for i in 0..indexed.len() {
         assert!(client.verify_certificate(&indexed.get(i).unwrap()));
     }
@@ -10949,7 +10949,7 @@ fn test_bulk_revoke_only_affects_target_course() {
     assert!(!other_cert.revoked);
     assert_eq!(other_cert.revocation_reason, None);
     assert!(client.verify_certificate(&String::from_str(&env, "CERT-BULK-OTHER")));
-    assert_eq!(client.get_course_certificates(&other_course_id).len(), 1);
+    assert_eq!(client.get_course_certificates(&other_course_id, 0, 50).len(), 1);
 }
 
 #[test]
@@ -11096,7 +11096,7 @@ fn test_paginated_bulk_revoke_progresses_through_pages() {
             cert_name,
         );
     }
-    assert_eq!(client.get_course_certificates(&course_id).len(), 5);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 5);
 
     // Page 1: cursor=0, limit=2 → revoke 2, advance to cursor=2
     let page = client.bulk_revoke_certificates_paged(&admin, &course_id, &0u32, &2u32);
@@ -11264,7 +11264,7 @@ fn test_paginated_bulk_revoke_clamps_limit() {
         );
     });
 
-    assert_eq!(client.get_course_certificates(&course_id).len(), total);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), total);
 
     // An oversized limit is clamped to MAX_PAGE_SIZE.
     let page = client.bulk_revoke_certificates_paged(&admin, &course_id, &0u32, &u32::MAX);
@@ -11439,14 +11439,14 @@ fn test_bulk_revoke_preserves_certificate_records_and_index() {
         before.push_back(client.get_certificate(&admin, &cert_id));
     }
 
-    let index_before = client.get_course_certificates(&course_id);
+    let index_before = client.get_course_certificates(&course_id, 0, 50);
     assert_eq!(index_before.len(), cert_names.len() as u32);
 
     let revoked_count = client.bulk_revoke_course_certificates(&admin, &course_id);
     assert_eq!(revoked_count, cert_names.len() as u32);
 
     // The index is unchanged: same length, same order, same IDs.
-    let index_after = client.get_course_certificates(&course_id);
+    let index_after = client.get_course_certificates(&course_id, 0, 50);
     assert_eq!(index_after.len(), index_before.len());
     for i in 0..index_before.len() {
         assert_eq!(index_after.get(i).unwrap(), index_before.get(i).unwrap());
@@ -11496,7 +11496,7 @@ fn test_get_course_certificates_empty_for_course_without_issuance() {
 
     assert_eq!(
         client
-            .get_course_certificates(&String::from_str(&env, "COURSE-BULK-NONE"))
+            .get_course_certificates(&String::from_str(&env, "COURSE-BULK-NONE"), 0, 50)
             .len(),
         0
     );
@@ -12927,7 +12927,7 @@ fn test_waitlist_leave_non_member_rejected_preserves_queue() {
     client.join_waitlist(&first, &course_id);
     client.join_waitlist(&second, &course_id);
 
-    let queue_before = client.get_waitlist(&course_id);
+    let queue_before = client.get_waitlist(&course_id, 0, 50);
     assert_eq!(queue_before.len(), 2);
 
     // A third student who never joined must not be able to leave the queue.
@@ -12938,7 +12938,7 @@ fn test_waitlist_leave_non_member_rejected_preserves_queue() {
         "waitlist_leave must reject a student who never joined the waitlist"
     );
 
-    let queue_after = client.get_waitlist(&course_id);
+    let queue_after = client.get_waitlist(&course_id, 0, 50);
     assert_eq!(
         queue_after.len(),
         2,
@@ -13496,7 +13496,7 @@ fn test_process_refund_archives_enrollment_to_history() {
     );
 
     // The history must contain exactly one entry with is_refunded=true.
-    let history = client.get_enrollment_history(&admin, &student, &course_id);
+    let history = client.get_enrollment_history(&admin, &student, &course_id, 0, 50);
 
     assert_eq!(
         history.len(),
@@ -14305,7 +14305,7 @@ fn test_registry_lists_each_instructor_once() {
         100_000_000,
     );
 
-    let registry = client.get_all_instructors(&admin);
+    let registry = client.get_all_instructors(&admin, 0, 50);
     assert_eq!(registry.len(), 2);
     assert_eq!(registry.get(0).unwrap(), instructor);
     assert_eq!(registry.get(1).unwrap(), other);
@@ -14355,7 +14355,7 @@ fn test_transferee_is_listed_once_on_first_registration() {
         100_000_000,
     );
 
-    let registry = client.get_all_instructors(&admin);
+    let registry = client.get_all_instructors(&admin, 0, 50);
     assert_eq!(registry.len(), 2);
     assert_eq!(registry.get(0).unwrap(), instructor);
     assert_eq!(registry.get(1).unwrap(), transferee);
@@ -14393,7 +14393,7 @@ fn test_pre_upgrade_instructor_is_not_relisted_without_lookup_key() {
         100_000_000,
     );
 
-    let registry = client.get_all_instructors(&admin);
+    let registry = client.get_all_instructors(&admin, 0, 50);
     assert_eq!(registry.len(), 1);
     assert_eq!(registry.get(0).unwrap(), instructor);
 }
@@ -14491,7 +14491,7 @@ fn test_issue245_re_enroll_preserves_history_two_attempts() {
     );
     client.re_enroll(&student, &course_id);
 
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client.get_enrollment_history(&student, &student, &course_id, 0, 50);
     assert_eq!(history.len(), 2);
     assert!(history.get(0).unwrap().completed);
     assert!(history.get(1).unwrap().completed);
@@ -15812,7 +15812,7 @@ fn test_issue_certificate_rejects_duplicate_id() {
     assert_eq!(matches, 1, "student index must hold exactly one entry");
 
     // The course's certificate index also contains exactly one entry.
-    let course_certs = client.get_course_certificates(&course_a);
+    let course_certs = client.get_course_certificates(&course_a, 0, 50);
     let mut course_matches = 0u32;
     for id in course_certs.iter() {
         if id == cert_id {
@@ -16058,17 +16058,17 @@ fn test_current_wasm_hash_none_before_first_upgrade() {
 
     client.withdraw_earnings(&instructor, &token_id, &0);
 
-    let snapshot = client.get_withdrawal_history(&instructor, &token_id);
+    let snapshot = client.get_withdrawal_history(&instructor, &token_id, 0, 50);
     assert_eq!(snapshot.len(), 1);
 
     // Fetching the history a second time returns an identical result.
-    let snapshot2 = client.get_withdrawal_history(&instructor, &token_id);
+    let snapshot2 = client.get_withdrawal_history(&instructor, &token_id, 0, 50);
     assert_eq!(snapshot2.len(), 1);
     assert_eq!(snapshot2.get(0).unwrap().amount, snapshot.get(0).unwrap().amount);
 
     // The contract has no `clear_withdrawal_history` or similar endpoint;
     // confirm the entry count has not changed.
-    assert_eq!(client.get_withdrawal_history(&instructor, &token_id).len(), 1);
+    assert_eq!(client.get_withdrawal_history(&instructor, &token_id, 0, 50).len(), 1);
 
     // --- Additional tests from upstream ---
     let course_id = String::from_str(&env, "COURSE-ALL-MISSING");
@@ -16186,7 +16186,7 @@ fn test_archived_enrollment_cannot_be_refunded_twice() {
     assert_eq!(balance_after - balance_before, 1_000_000_000);
 
     // History has exactly one refunded entry.
-    let history = client.get_enrollment_history(&admin, &student, &course_id);
+    let history = client.get_enrollment_history(&admin, &student, &course_id, 0, 50);
     assert_eq!(history.len(), 1);
     assert!(history.get(0).unwrap().is_refunded);
 
@@ -16206,7 +16206,7 @@ fn test_archived_enrollment_cannot_be_refunded_twice() {
     // No additional history entry.
     assert_eq!(
         client
-            .get_enrollment_history(&admin, &student, &course_id)
+            .get_enrollment_history(&admin, &student, &course_id, 0, 50)
             .len(),
         1,
         "no additional history entry after failed second refund"
@@ -16228,7 +16228,7 @@ fn test_archived_enrollment_cannot_be_refunded_twice() {
     );
     assert_eq!(
         client
-            .get_enrollment_history(&admin, &student, &course_id)
+            .get_enrollment_history(&admin, &student, &course_id, 0, 50)
             .len(),
         1,
         "archive_course must not append a second refunded history entry"
@@ -16276,7 +16276,7 @@ fn test_bulk_revoke_all_missing_certificates() {
     assert_eq!(revoked_count, 0);
 
     // The index is still intact.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 1);
+    assert_eq!(client.get_course_certificates(&course_id, 0, 50).len(), 1);
 }
 
 #[should_panic(expected = "register_course: category name too long")]
