@@ -16385,3 +16385,87 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+#[test]
+fn regression_prerequisite_edges() {
+    let (env, id, token, admin, _, _, teacher) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    for name in ["EDGE-A", "EDGE-B", "EDGE-C"] {
+        register_and_approve_course(&env, &c, &token, &admin, &teacher, name, 100_000_000);
+    }
+    let a = String::from_str(&env, "EDGE-A");
+    let b = String::from_str(&env, "EDGE-B");
+    let d = String::from_str(&env, "EDGE-C");
+    let deps = soroban_sdk::vec![&env, a.clone()];
+    assert!(c.try_set_prerequisite_courses(&teacher, &a, &deps).is_err());
+    c.set_prerequisite_courses(&teacher, &b, &deps);
+    c.set_prerequisite_courses(&teacher, &d, &soroban_sdk::vec![&env, b]);
+    assert!(c
+        .try_set_prerequisite_courses(&teacher, &a, &soroban_sdk::vec![&env, d])
+        .is_err());
+    assert!(c.get_course(&a).unwrap().prerequisite_course_ids.is_empty());
+}
+
+#[test]
+fn regression_expiry_boundaries() {
+    use soroban_sdk::testutils::Ledger;
+    let (env, id, token_id, admin, _, _, teacher) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    let key = String::from_str(&env, "EXPIRY-CHECK");
+    env.ledger().set_sequence_number(100);
+    register_and_approve_course(
+        &env,
+        &c,
+        &token_id,
+        &admin,
+        &teacher,
+        "EXPIRY-CHECK",
+        100_000_000,
+    );
+    c.set_enrollment_expiry(&teacher, &key, &Some(10));
+    c.set_course_expiry(&teacher, &key, &Some(120));
+    let student = mint_and_enroll_student(&env, &c, &token_id, "EXPIRY-CHECK");
+    env.ledger().set_sequence_number(111);
+    assert!(c.try_mark_completed(&admin, &student, &key, &None).is_err());
+    assert_eq!(c.has_completed(&student, &key), Some(false));
+    let late = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&late, &500_000_000);
+    env.ledger().set_sequence_number(121);
+    assert!(c.try_enroll(&late, &key).is_err());
+    c.set_course_expiry(&teacher, &key, &None);
+    c.enroll(&late, &key);
+    c.mark_completed(&admin, &late, &key, &None);
+}
+
+#[test]
+fn regression_issued_cap() {
+    let (env, id, token, admin, _, _, teacher) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    let key = String::from_str(&env, "ISSUED-CAP");
+    register_and_approve_course(
+        &env,
+        &c,
+        &token,
+        &admin,
+        &teacher,
+        "ISSUED-CAP",
+        100_000_000,
+    );
+    let student = mint_and_enroll_student(&env, &c, &token, "ISSUED-CAP");
+    c.mark_completed(&admin, &student, &key, &None);
+    c.issue_certificate(
+        &admin,
+        &student,
+        &key,
+        &String::from_str(&env, "CERT-CAP-001"),
+        &key,
+        &get_enrollment_ref(&env, &c, &student, "ISSUED-CAP"),
+        &None,
+        &None,
+    );
+    c.set_max_certificates(&teacher, &key, &Some(1));
+    assert!(c
+        .try_set_max_certificates(&teacher, &key, &Some(0))
+        .is_err());
+    assert_eq!(c.get_course(&key).unwrap().max_certificates, Some(1));
+}
