@@ -16385,3 +16385,83 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+#[test]
+fn regression_waitlist_fifo() {
+    let (env, id, token, admin, _, _, instructor) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    let key = String::from_str(&env, "FIFO-TEST");
+    register_and_approve_course(
+        &env,
+        &c,
+        &token,
+        &admin,
+        &instructor,
+        "FIFO-TEST",
+        100_000_000,
+    );
+    c.update_course(&admin, &key, &None, &Some(Some(1)));
+    mint_and_enroll_student(&env, &c, &token, "FIFO-TEST");
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let d = Address::generate(&env);
+    for student in [&a, &b, &d] {
+        c.join_waitlist(student, &key);
+    }
+    assert!(c.try_join_waitlist(&b, &key).is_err());
+    c.leave_waitlist(&b, &key);
+    assert!(c.try_leave_waitlist(&b, &key).is_err());
+    assert_eq!(c.get_waitlist(&key).unwrap(), soroban_sdk::vec![&env, a, d]);
+}
+
+#[test]
+fn regression_upgrade_ledger() {
+    use soroban_sdk::testutils::Ledger;
+    let (env, id, _, admin, second, _, _) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    env.ledger().set_sequence_number(123);
+    let hash = BytesN::from_array(&env, &[42; 32]);
+    assert!(c
+        .try_propose_upgrade(&admin, &Address::generate(&env), &hash)
+        .is_err());
+    assert!(c.get_pending_upgrade().is_none());
+    c.propose_upgrade(&admin, &second, &hash);
+    let p = c.get_pending_upgrade().unwrap();
+    assert_eq!(p.new_wasm_hash, hash);
+    assert_eq!(p.proposed_at_ledger, 123);
+    assert_eq!(p.effective_ledger, 123 + c.get_upgrade_timelock());
+}
+
+#[test]
+fn regression_full_waitlist() {
+    let (env, id, token, admin, _, _, instructor) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    let key = String::from_str(&env, "FULL-QUEUE");
+    register_and_approve_course(
+        &env,
+        &c,
+        &token,
+        &admin,
+        &instructor,
+        "FULL-QUEUE",
+        100_000_000,
+    );
+    c.update_course(&admin, &key, &None, &Some(Some(1)));
+    mint_and_enroll_student(&env, &c, &token, "FULL-QUEUE");
+    env.cost_estimate().budget().reset_unlimited();
+    let mut queue = soroban_sdk::Vec::new(&env);
+    // Seed the queue one short of the 500-entry capacity in #289.
+    for _ in 0..499 {
+        queue.push_back(Address::generate(&env));
+    }
+    env.as_contract(&id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::CourseWaitlist(key.clone()), &queue);
+    });
+    let last = Address::generate(&env);
+    c.join_waitlist(&last, &key);
+    assert!(c.try_join_waitlist(&Address::generate(&env), &key).is_err());
+    queue.push_back(last);
+    assert_eq!(c.get_waitlist(&key).unwrap(), queue);
+}
