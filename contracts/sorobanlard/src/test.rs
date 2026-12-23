@@ -16385,3 +16385,33 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// #4: a failing course mid-batch must roll back all earlier enrollments and
+// must not charge the student for them.
+#[test]
+fn test_batch_enroll_rolls_back_prior_enrollments_on_failure() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    let c1 = String::from_str(&env, "BATCH-ROLLBACK-1");
+    let c2 = String::from_str(&env, "BATCH-ROLLBACK-2");
+    let missing = String::from_str(&env, "BATCH-ROLLBACK-MISSING");
+    register_and_approve_course(&env, &client, &token_id, &admin, &instructor, &c1, 100_000_000);
+    register_and_approve_course(&env, &client, &token_id, &admin, &instructor, &c2, 100_000_000);
+
+    let balance_before = token::Client::new(&env, &token_id).balance(&student);
+    let mut course_ids = soroban_sdk::Vec::new(&env);
+    course_ids.push_back(c1.clone());
+    course_ids.push_back(c2.clone());
+    course_ids.push_back(missing);
+
+    assert!(client.try_batch_enroll(&student, &course_ids).is_err());
+
+    for id in [c1, c2] {
+        assert!(!client.is_enrolled(&student, &id));
+    }
+    assert_eq!(token::Client::new(&env, &token_id).balance(&student), balance_before);
+}
