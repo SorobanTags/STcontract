@@ -40,6 +40,10 @@ and update the backend mapping in the same PR.
 | Arbitration already resolved / not open | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Upgrade timelock not elapsed | The contract upgrade is still within its review window. | `409` `UPGRADE_TIMELOCK_ACTIVE` |
 | Treasury update still pending | The new treasury address is not yet active. | `409` `TREASURY_UPDATE_PENDING` |
+| `address is not an approver` | The address does not hold the approver role, so there is nothing to remove. | `500` `CONTRACT_ERROR` |
+| `callers are not the pending admins` | Only the proposed admin pair can accept the admin transfer. | `500` `CONTRACT_ERROR` |
+| `expiry must be in the future` | The admin expiry must be later than the current ledger. | `500` `CONTRACT_ERROR` |
+| `platform has reached maximum total enrollment capacity` | The platform is full; no new enrollments are accepted until a seat is released or the cap is raised. | `500` `CONTRACT_ERROR` |
 | Any other unexpected panic | Something went wrong processing your request. | `500` `CONTRACT_ERROR` |
 
 ## Approved-token validation

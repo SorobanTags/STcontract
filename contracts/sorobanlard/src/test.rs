@@ -16385,3 +16385,240 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ADMIN CONTROL TESTS (#178, #179, #180, #181)
+// ============================================================
+
+const UNAUTHORIZED_CONDITION: &str = "Unauthorized caller";
+
+/// Run `f`, assert it panics with `message`, and assert that ERRORS.md maps
+/// `condition` to `api_response` (HTTP status and error code).
+fn assert_documented_panic(message: &str, condition: &str, api_response: &str, f: impl FnOnce()) {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .expect_err("call must be rejected");
+    let actual = payload
+        .downcast_ref::<std::string::String>()
+        .map(|s| s.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        actual.contains(message),
+        "expected panic `{message}`, got: {actual}"
+    );
+
+    let documented = include_str!("../../../ERRORS.md").lines().any(|row| {
+        let mut cells = row.split('|').map(|cell| cell.trim());
+        cells.nth(1).is_some_and(|c| c.contains(condition)) && cells.nth(1) == Some(api_response)
+    });
+    assert!(
+        documented,
+        "ERRORS.md must map `{condition}` to {api_response}"
+    );
+}
+
+/// Approvers are optional delegates and never count towards the multisig,
+/// which is always the admin + secondary admin pair. Removing every approver
+/// must therefore leave the two-signature requirement intact.
+#[test]
+fn test_remove_all_approvers_keeps_multisig_minimum() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let approver1 = Address::generate(&env);
+    let approver2 = Address::generate(&env);
+    client.add_approver(&admin, &approver1);
+    client.add_approver(&admin, &approver2);
+
+    client.remove_approver(&admin, &approver1);
+    client.remove_approver(&admin, &approver2);
+
+    // One admin plus a removed approver is still not enough.
+    let expiry = env.ledger().sequence() + 100;
+    assert_documented_panic(
+        "unauthorized: requires both admin signatures",
+        UNAUTHORIZED_CONDITION,
+        "`403` `FORBIDDEN`",
+        || client.set_admin_expiry(&admin, &approver1, &Some(expiry)),
+    );
+    assert_eq!(client.get_admin_expiry(), None);
+
+    // Both admins together still are.
+    client.set_admin_expiry(&admin, &sec_admin, &Some(expiry));
+    assert_eq!(client.get_admin_expiry(), Some(expiry));
+}
+
+#[test]
+fn test_remove_approver_cannot_remove_multisig_admin() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    assert_documented_panic(
+        "address is not an approver",
+        "`address is not an approver`",
+        "`500` `CONTRACT_ERROR`",
+        || client.remove_approver(&admin, &sec_admin),
+    );
+    assert!(client.try_remove_approver(&admin, &admin).is_err());
+
+    // Both signers survive, so multisig operations still work.
+    let expiry = env.ledger().sequence() + 100;
+    client.set_admin_expiry(&admin, &sec_admin, &Some(expiry));
+    assert_eq!(client.get_admin_expiry(), Some(expiry));
+}
+
+#[test]
+fn test_transfer_admin_takes_effect_only_after_acceptance() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let new_admin = Address::generate(&env);
+    let new_sec = Address::generate(&env);
+
+    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
+
+    // Proposed but not accepted: the current admin keeps control.
+    assert_documented_panic(
+        "unauthorized: update_default_fee - caller is not admin",
+        UNAUTHORIZED_CONDITION,
+        "`403` `FORBIDDEN`",
+        || client.update_default_fee(&new_admin, &30u32),
+    );
+    client.update_default_fee(&admin, &25u32);
+    assert_eq!(client.get_platform_fee(&admin), 25);
+
+    client.accept_admin(&new_admin, &new_sec);
+
+    // Accepted: control moves to the new admin.
+    assert!(client.try_update_default_fee(&admin, &35u32).is_err());
+    client.update_default_fee(&new_admin, &30u32);
+    assert_eq!(client.get_platform_fee(&new_admin), 30);
+}
+
+#[test]
+fn test_transfer_admin_acceptance_by_wrong_pair_keeps_current_admin() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let new_admin = Address::generate(&env);
+    let new_sec = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
+    assert_documented_panic(
+        "callers are not the pending admins",
+        "`callers are not the pending admins`",
+        "`500` `CONTRACT_ERROR`",
+        || client.accept_admin(&new_admin, &stranger),
+    );
+
+    // The current admin is unchanged and the proposal is still open.
+    client.update_default_fee(&admin, &25u32);
+    assert_eq!(client.get_platform_fee(&admin), 25);
+    client.accept_admin(&new_admin, &new_sec);
+    client.update_default_fee(&new_admin, &30u32);
+    assert_eq!(client.get_platform_fee(&new_admin), 30);
+}
+
+#[test]
+fn test_set_admin_expiry_rejects_past_and_current_ledger() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    env.ledger().with_mut(|l| l.sequence_number += 100);
+    let now = env.ledger().sequence();
+
+    client.set_admin_expiry(&admin, &sec_admin, &Some(now + 50));
+    assert_documented_panic(
+        "expiry must be in the future",
+        "`expiry must be in the future`",
+        "`500` `CONTRACT_ERROR`",
+        || client.set_admin_expiry(&admin, &sec_admin, &Some(now - 1)),
+    );
+    assert!(client
+        .try_set_admin_expiry(&admin, &sec_admin, &Some(now))
+        .is_err());
+
+    // Rejected calls leave the previous expiry in place.
+    assert_eq!(client.get_admin_expiry(), Some(now + 50));
+    client.set_admin_expiry(&admin, &sec_admin, &Some(now + 1));
+    assert_eq!(client.get_admin_expiry(), Some(now + 1));
+}
+
+#[test]
+fn test_set_admin_expiry_enforced_on_privileged_calls_at_boundary() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let expiry = env.ledger().sequence() + 10;
+    client.set_admin_expiry(&admin, &sec_admin, &Some(expiry));
+
+    // Last ledger before expiry: still allowed.
+    env.ledger().with_mut(|l| l.sequence_number = expiry - 1);
+    client.update_default_fee(&admin, &25u32);
+    assert_eq!(client.get_platform_fee(&admin), 25);
+
+    // At the expiry ledger: single-admin and multisig calls are both blocked.
+    env.ledger().with_mut(|l| l.sequence_number = expiry);
+    assert_documented_panic(
+        "admin role has expired",
+        "`admin role has expired`",
+        "`403` `ADMIN_EXPIRED`",
+        || client.update_default_fee(&admin, &30u32),
+    );
+    assert!(client
+        .try_set_admin_expiry(&admin, &sec_admin, &None)
+        .is_err());
+    assert_eq!(client.get_admin_expiry(), Some(expiry));
+}
+
+#[test]
+fn test_platform_enrollment_cap_rejects_across_courses_until_raised() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let price = 100_000_000;
+    for id in ["CAP-A", "CAP-B"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, price);
+    }
+    let course_a = String::from_str(&env, "CAP-A");
+    let course_b = String::from_str(&env, "CAP-B");
+    let students = [(); 3].map(|_| {
+        let student = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+        student
+    });
+
+    // The cap counts enrollments platform-wide, not per course.
+    client.set_platform_enrollment_cap(&admin, &Some(2));
+    assert_eq!(client.get_platform_enrollment_cap(), Some(2));
+    client.enroll(&students[0], &course_a);
+    client.enroll(&students[1], &course_b);
+    assert_documented_panic(
+        "platform has reached maximum total enrollment capacity",
+        "`platform has reached maximum total enrollment capacity`",
+        "`500` `CONTRACT_ERROR`",
+        || client.enroll(&students[2], &course_a),
+    );
+
+    // The rejected student is neither enrolled nor charged.
+    assert!(!client.is_enrolled(&students[2], &course_a));
+    assert_eq!(client.get_total_active_enrollments(), 2);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(token_client.balance(&students[2]), price);
+
+    client.set_platform_enrollment_cap(&admin, &Some(3));
+    client.enroll(&students[2], &course_a);
+    assert!(client.is_enrolled(&students[2], &course_a));
+    assert_eq!(client.get_total_active_enrollments(), 3);
+}
+
+#[test]
+fn test_set_platform_enrollment_cap_rejects_non_admin() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.set_platform_enrollment_cap(&admin, &Some(2));
+
+    let stranger = Address::generate(&env);
+    assert_documented_panic(
+        "unauthorized: set_platform_enrollment_cap - caller is not admin",
+        UNAUTHORIZED_CONDITION,
+        "`403` `FORBIDDEN`",
+        || client.set_platform_enrollment_cap(&stranger, &Some(1_000)),
+    );
+    assert_eq!(client.get_platform_enrollment_cap(), Some(2));
+}
