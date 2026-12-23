@@ -16385,3 +16385,272 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUE #170 — set_fee_config platform/instructor split sums to 100%
+// ============================================================
+
+/// The admin configures only the platform share; the instructor share is the
+/// remainder. Every stroop paid must land with exactly one of the two.
+#[test]
+fn test_issue170_fee_config_split_sums_to_full_payment() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    client.set_fee_config(&admin, &token_id, &2_500u32);
+    assert_eq!(client.get_fee_config(&token_id).fee_bps, 2_500);
+
+    // Not divisible by the fee rate, so the split has to round.
+    let price = 100_000_001i128;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-170",
+        price,
+    );
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+    client.enroll(&student, &String::from_str(&env, "COURSE-170"));
+
+    let platform_share = token_client.balance(&treasury);
+    let instructor_share = client.get_instructor_earnings(&instructor, &token_id);
+    assert_eq!(platform_share, 25_000_000);
+    assert_eq!(instructor_share, 75_000_001);
+    assert_eq!(platform_share + instructor_share, price);
+}
+
+/// ERRORS.md: `fee_bps cannot exceed 10000` → INVALID_FEE_CONFIG.
+#[test]
+#[should_panic(expected = "fee_bps cannot exceed 10000")]
+fn test_issue170_fee_config_above_full_payment_panics() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.set_fee_config(&admin, &token_id, &10_001u32);
+}
+
+#[test]
+fn test_issue170_rejected_fee_config_keeps_previous_split() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.set_fee_config(&admin, &token_id, &2_500u32);
+    assert!(client
+        .try_set_fee_config(&admin, &token_id, &10_001u32)
+        .is_err());
+    assert_eq!(client.get_fee_config(&token_id).fee_bps, 2_500);
+}
+
+// ============================================================
+// ISSUE #171 — add_approved_token event and visibility
+// ============================================================
+
+#[test]
+fn test_issue171_add_approved_token_emits_event_and_is_visible() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    assert!(!client.get_approved_token(&new_token));
+
+    client.add_approved_token(&admin, &new_token);
+
+    // Read the event before any further invocation.
+    let (event_admin, event_token): (Address, Address) =
+        last_event_val(&env, &contract_id, "token_whitelisted")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert_eq!(event_token, new_token);
+    assert!(client.get_approved_token(&new_token));
+}
+
+/// ERRORS.md: unauthorized caller → FORBIDDEN.
+#[test]
+#[should_panic(expected = "unauthorized: add_approved_token - caller is not admin")]
+fn test_issue171_add_approved_token_non_admin_panics() {
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.add_approved_token(&Address::generate(&env), &token_id);
+}
+
+#[test]
+fn test_issue171_rejected_token_is_not_visible() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+
+    assert!(client
+        .try_add_approved_token(&Address::generate(&env), &new_token)
+        .is_err());
+    assert!(!client.get_approved_token(&new_token));
+}
+
+// ============================================================
+// ISSUE #172 — remove_approved_token leaves existing enrollments intact
+// ============================================================
+
+#[test]
+fn test_issue172_remove_approved_token_keeps_existing_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-172",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-172");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
+    client.enroll(&student, &course_id);
+
+    let before = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    let earnings_before = client.get_instructor_earnings(&instructor, &token_id);
+
+    client.remove_approved_token(&admin, &token_id);
+    assert!(!client.get_approved_token(&token_id));
+
+    let after = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(client.is_enrolled(&student, &course_id));
+    assert_eq!(after.amount_paid, before.amount_paid);
+    assert_eq!(after.enrolled_at_ledger, before.enrolled_at_ledger);
+    assert!(!after.completed);
+    assert!(!after.is_refunded);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        earnings_before
+    );
+
+    // The student can still finish the course.
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(String::from_str(&env, "evidence_hash")),
+    );
+    assert_eq!(client.has_completed(&student, &course_id), Some(true));
+}
+
+/// ERRORS.md: `course token is not approved` → TOKEN_NOT_APPROVED.
+#[test]
+#[should_panic(expected = "course token is not approved")]
+fn test_issue172_new_enrollment_with_removed_token_panics() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-172-NEW",
+        100_000_000,
+    );
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
+
+    client.remove_approved_token(&admin, &token_id);
+    client.enroll(&student, &String::from_str(&env, "COURSE-172-NEW"));
+}
+
+// ============================================================
+// ISSUE #173 — freeze_instructor blocks register_course / update_course
+// ============================================================
+
+#[test]
+fn test_issue173_freeze_blocks_register_and_update_until_unfrozen() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-173",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-173");
+    let new_id = String::from_str(&env, "COURSE-173-NEW");
+    let hash = BytesN::from_array(&env, &[1u8; 32]);
+    let categories = soroban_sdk::Vec::new(&env);
+
+    client.freeze_instructor(&admin, &instructor);
+    assert!(client.is_instructor_frozen(&instructor));
+
+    assert!(client
+        .try_register_course(
+            &instructor,
+            &new_id,
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &hash,
+            &categories,
+        )
+        .is_err());
+    assert!(client.get_course(&new_id).is_none());
+    assert!(client
+        .try_update_course(&instructor, &course_id, &Some(200_000_000i128), &None)
+        .is_err());
+    assert_eq!(client.get_course(&course_id).unwrap().price, 100_000_000);
+
+    // Both calls succeed with the same arguments once the freeze is lifted.
+    client.unfreeze_instructor(&admin, &instructor);
+    client.register_course(
+        &instructor,
+        &new_id,
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &hash,
+        &categories,
+    );
+    assert!(client.get_course(&new_id).is_some());
+    client.update_course(&instructor, &course_id, &Some(200_000_000i128), &None);
+    assert_eq!(client.get_course(&course_id).unwrap().price, 200_000_000);
+}
+
+/// ERRORS.md: `instructor is frozen` → INSTRUCTOR_FROZEN. The register_course
+/// message is covered by `test_frozen_instructor_cannot_register_course`.
+#[test]
+#[should_panic(expected = "instructor is frozen")]
+fn test_issue173_frozen_instructor_update_course_panics() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-173-UPD",
+        100_000_000,
+    );
+
+    client.freeze_instructor(&admin, &instructor);
+    client.update_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-173-UPD"),
+        &Some(200_000_000i128),
+        &None,
+    );
+}
