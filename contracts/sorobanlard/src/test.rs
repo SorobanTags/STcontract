@@ -16385,3 +16385,225 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUES #174-#177 — freeze / block / approver access control
+// Panic messages asserted here are documented in ERRORS.md.
+// ============================================================
+
+fn access_control_register(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    instructor: &Address,
+    course_id: &str,
+) {
+    client.register_course(
+        instructor,
+        &String::from_str(env, course_id),
+        &100_000_000i128,
+        token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(env),
+    );
+}
+
+/// Approve two courses ("AC-1", "AC-2") and return their IDs.
+fn access_control_courses(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+) -> soroban_sdk::Vec<String> {
+    let mut ids = soroban_sdk::Vec::new(env);
+    for id in ["AC-1", "AC-2"] {
+        register_and_approve_course(env, client, token_id, admin, instructor, id, 100_000_000);
+        ids.push_back(String::from_str(env, id));
+    }
+    ids
+}
+
+fn access_control_student(env: &Env, token_id: &Address) -> Address {
+    let student = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&student, &1_000_000_000);
+    student
+}
+
+// --- #174: unfreeze_instructor ---
+
+#[test]
+fn test_issue174_unfreeze_instructor_restores_register_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "UNFREEZE-REG");
+
+    client.freeze_instructor(&admin, &instructor);
+    client.unfreeze_instructor(&admin, &instructor);
+    access_control_register(&env, &client, &token_id, &instructor, "UNFREEZE-REG");
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.instructor, instructor);
+}
+
+#[test]
+#[should_panic(expected = "instructor is frozen")]
+fn test_issue174_frozen_instructor_cannot_register_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.freeze_instructor(&admin, &instructor);
+    access_control_register(&env, &client, &token_id, &instructor, "FROZEN-REG");
+}
+
+#[test]
+#[should_panic(expected = "unauthorized: unfreeze_instructor - caller is not admin")]
+fn test_issue174_unfreeze_instructor_requires_admin() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.freeze_instructor(&admin, &instructor);
+    client.unfreeze_instructor(&instructor, &instructor);
+}
+
+// --- #175: block_student ---
+
+#[test]
+fn test_issue175_block_student_only_affects_blocked_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let ids = access_control_courses(&env, &client, &token_id, &admin, &instructor);
+    let blocked = access_control_student(&env, &token_id);
+    let other = access_control_student(&env, &token_id);
+
+    client.block_student(&admin, &blocked);
+    assert!(client.try_enroll(&blocked, &ids.get(0).unwrap()).is_err());
+    assert!(client.try_batch_enroll(&blocked, &ids).is_err());
+
+    client.batch_enroll(&other, &ids);
+    for id in ids.iter() {
+        assert!(!client.is_enrolled(&blocked, &id));
+        assert!(client.is_enrolled(&other, &id));
+    }
+    // The rejected calls must not have charged the blocked student.
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&blocked),
+        1_000_000_000
+    );
+}
+
+#[test]
+#[should_panic(expected = "student is blocked")]
+fn test_issue175_blocked_student_enroll_panics() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let ids = access_control_courses(&env, &client, &token_id, &admin, &instructor);
+    let student = access_control_student(&env, &token_id);
+
+    client.block_student(&admin, &student);
+    client.enroll(&student, &ids.get(0).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "student is blocked")]
+fn test_issue175_blocked_student_batch_enroll_panics() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let ids = access_control_courses(&env, &client, &token_id, &admin, &instructor);
+    let student = access_control_student(&env, &token_id);
+
+    client.block_student(&admin, &student);
+    client.batch_enroll(&student, &ids);
+}
+
+// --- #176: unblock_student ---
+
+#[test]
+fn test_issue176_unblock_student_allows_enroll() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let ids = access_control_courses(&env, &client, &token_id, &admin, &instructor);
+    let course_id = ids.get(0).unwrap();
+    let student = access_control_student(&env, &token_id);
+
+    client.block_student(&admin, &student);
+    assert!(client.try_enroll(&student, &course_id).is_err());
+
+    client.unblock_student(&admin, &student);
+    client.enroll(&student, &course_id);
+    assert!(client.is_enrolled(&student, &course_id));
+}
+
+#[test]
+#[should_panic(expected = "student is blocked")]
+fn test_issue176_unblocking_another_student_does_not_unblock() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let ids = access_control_courses(&env, &client, &token_id, &admin, &instructor);
+    let student = access_control_student(&env, &token_id);
+
+    client.block_student(&admin, &student);
+    client.unblock_student(&admin, &Address::generate(&env));
+    client.enroll(&student, &ids.get(0).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "unauthorized: unblock_student - caller is not admin")]
+fn test_issue176_unblock_student_requires_admin() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.block_student(&admin, &student);
+    client.unblock_student(&student, &student);
+}
+
+// --- #177: add_approver ---
+
+#[test]
+fn test_issue177_add_approver_up_to_max_and_reuse_freed_slot() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let first = Address::generate(&env);
+    client.add_approver(&admin, &first);
+    // A rejected duplicate must not consume a slot.
+    assert!(client.try_add_approver(&admin, &first).is_err());
+    for _ in 1..SorobanLardContract::MAX_APPROVERS {
+        let approver = Address::generate(&env);
+        client.add_approver(&admin, &approver);
+        assert!(client.is_approver_address(&approver));
+    }
+
+    let extra = Address::generate(&env);
+    assert!(client.try_add_approver(&admin, &extra).is_err());
+    assert!(!client.is_approver_address(&extra));
+
+    client.remove_approver(&admin, &first);
+    client.add_approver(&admin, &extra);
+    assert!(client.is_approver_address(&extra));
+}
+
+#[test]
+#[should_panic(expected = "address is already an approver")]
+fn test_issue177_add_approver_rejects_duplicate() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let approver = Address::generate(&env);
+
+    client.add_approver(&admin, &approver);
+    client.add_approver(&admin, &approver);
+}
+
+#[test]
+#[should_panic(expected = "maximum number of approvers reached")]
+fn test_issue177_add_approver_rejects_above_max() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    for _ in 0..=SorobanLardContract::MAX_APPROVERS {
+        client.add_approver(&admin, &Address::generate(&env));
+    }
+}
