@@ -500,7 +500,7 @@ pub struct Enrollment {
 /// An on-chain certificate of completion
 /// Acts as a lightweight NFT — a verifiable proof of skill attainment.
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Certificate {
     /// Unique certificate ID
     pub id: String,
@@ -832,6 +832,9 @@ contract_data_key! {
         /// (instructor, token) pair. Written by `withdraw_earnings()` on every
         /// successful payout. Read by `get_withdrawal_history()`.
         WithdrawalHistory(Address, Address),
+        /// Sum of all unwithdrawn `InstructorEarnings` for a token. Caps what
+        /// `withdraw_tokens()` may sweep.
+        OutstandingEarnings(Address),
     }
 }
 
@@ -847,6 +850,25 @@ const _: () = assert!(DataKey2::VARIANT_COUNT <= DATA_KEY_VARIANT_LIMIT);
 #[derive(Clone, Debug)]
 pub struct InstructorRegisteredKey {
     pub instructor: Address,
+}
+
+/// State of a certificate revocation's challenge window.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum RevocationChallengeStatus {
+    /// The holder can still challenge the revocation.
+    Open,
+    /// The window has closed and the revocation is permanent.
+    Completed,
+}
+
+/// Result of `get_revocation_challenge`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationChallengeInfo {
+    pub status: RevocationChallengeStatus,
+    /// Ledger sequence at which the challenge window closes.
+    pub deadline: u32,
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1652,8 +1674,8 @@ impl SorobanLardContract {
     /// Read-only query for the pending certificate revocation challenge.
     ///
     /// Returns the challenge status and deadline for a certificate, or `None`
-    /// when no challenge has ever been opened for it. This function performs no
-    /// storage writes; it only reads the challenge record and extends its TTL.
+    /// when it has no revocation on record. The result is derived from the
+    /// certificate's `revocation_deadline`; nothing is written to storage.
     ///
     /// Authorization mirrors `get_certificate`: only the certificate holder
     /// (student), the course instructor, or an admin may query the challenge.
@@ -1664,12 +1686,10 @@ impl SorobanLardContract {
     /// - `certificate_id` — the certificate whose challenge is being queried
     ///
     /// # Returns
-    /// - `Some(RevocationChallengeInfo { status, deadline })` when a challenge
-    ///   record exists. `status` is `Open` while the challenge window is active,
-    ///   `Completed` once it has been finalized, and `None` if the record exists
-    ///   but carries no active status. `deadline` is the ledger sequence at which
-    ///   an open challenge can be finalized.
-    /// - `None` when no challenge has been opened for the certificate.
+    /// - `Some(RevocationChallengeInfo { status, deadline })` when the
+    ///   certificate is revoked. `status` is `Open` before `deadline` and
+    ///   `Completed` from that ledger onwards.
+    /// - `None` when the certificate is not revoked.
     pub fn get_revocation_challenge(
         env: Env,
         caller: Address,
@@ -1688,27 +1708,23 @@ impl SorobanLardContract {
         };
 
         if !is_admin && !is_holder && !is_instructor {
-            panic!("unauthorized");
+            panic!("unauthorized: get_revocation_challenge");
         }
 
-        env.storage()
-            .instance()
-            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
-
-        let challenge_key = DataKey::RevocationChallenge(certificate_id.clone());
-        let challenge: Option<RevocationChallenge> =
-            env.storage().persistent().get(&challenge_key);
-
-        match challenge {
-            None => None,
-            Some(challenge) => {
-                Self::extend_persistent_ttl(&env, &challenge_key);
-                Some(RevocationChallengeInfo {
-                    status: challenge.status,
-                    deadline: challenge.deadline,
-                })
-            }
+        if !certificate.revoked {
+            return None;
         }
+
+        certificate
+            .revocation_deadline
+            .map(|deadline| RevocationChallengeInfo {
+                status: if env.ledger().sequence() < deadline {
+                    RevocationChallengeStatus::Open
+                } else {
+                    RevocationChallengeStatus::Completed
+                },
+                deadline,
+            })
     }
 
     /// Instructor or admin pauses a course.
@@ -2535,32 +2551,9 @@ impl SorobanLardContract {
         student: Address,
         course_id: String,
         discount_bps: u32,
-        redemption_code: String,
     ) {
         student.require_auth();
-        if discount_bps > 5_000 {
-            panic!("discount exceeds maximum 5000 bps");
-        }
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
-        let discount_amount = course
-            .price
-            .checked_mul(discount
-        env: Env,
-        student: Address,
-        course_id: String,
-        discount_bps: u32,
-    ) {
-        student.require_auth();
-        Self::enroll_internal_with_discount(
-            &env,
-            &student,
-            &course_id,
-            Some(discount_bps),
-            redemption_code,
-        );
-    }
-        );
+        Self::enroll_internal_with_discount(&env, &student, &course_id, Some(discount_bps));
     }
 
     /// Enroll a student in multiple courses atomically.
@@ -3621,6 +3614,8 @@ impl SorobanLardContract {
             env.storage().persistent().set(&earnings_key, &new_balance);
         }
 
+        Self::adjust_outstanding_earnings(&env, &token, -withdraw_amount);
+
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(
             &env.current_contract_address(),
@@ -4372,6 +4367,9 @@ impl SorobanLardContract {
     ///
     /// Rejects `amount <= 0` with a clear message before attempting the
     /// token transfer, consistent with `withdraw_earnings()`. (#236)
+    ///
+    /// Rejects amounts above the contract's balance minus the earnings still
+    /// owed to instructors in that token. (#189)
     pub fn withdraw_tokens(
         env: Env,
         admin1: Address,
@@ -4403,7 +4401,18 @@ impl SorobanLardContract {
             panic!("withdraw_tokens: destination cannot be the contract address");
         }
 
+        // Only the surplus over what instructors are still owed is recoverable.
         let token_client = token::Client::new(&env, &token);
+        let owed: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::OutstandingEarnings(token.clone()))
+            .unwrap_or(0);
+        let recoverable = token_client.balance(&env.current_contract_address()) - owed;
+        if amount > recoverable {
+            panic!("withdraw_tokens: amount exceeds recoverable balance");
+        }
+
         token_client.transfer(&env.current_contract_address(), &destination, &amount);
 
         env.events().publish(
@@ -6271,6 +6280,18 @@ impl SorobanLardContract {
         enrollment_ref
     }
 
+    /// Apply `delta` to the total still owed to instructors in `token`.
+    fn adjust_outstanding_earnings(env: &Env, token: &Address, delta: i128) {
+        let key = DataKey2::OutstandingEarnings(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let updated = current
+            .checked_add(delta)
+            .unwrap_or_else(|| panic!("overflow computing outstanding earnings"))
+            .max(0);
+        env.storage().persistent().set(&key, &updated);
+        Self::extend_persistent_ttl(env, &key);
+    }
+
     fn credit_instructor_earnings(env: &Env, instructor: &Address, token: &Address, amount: i128) {
         let key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
@@ -6279,6 +6300,7 @@ impl SorobanLardContract {
             .unwrap_or_else(|| panic!("overflow computing instructor earnings"));
         env.storage().persistent().set(&key, &new_balance);
         Self::extend_persistent_ttl(env, &key);
+        Self::adjust_outstanding_earnings(env, token, amount);
         // Also update the per-instructor total earnings accumulator
         let total_key = DataKey::InstructorTotalEarnings(instructor.clone());
         let current_total: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
@@ -6301,6 +6323,7 @@ impl SorobanLardContract {
         } else {
             env.storage().persistent().set(&key, &new_balance);
         }
+        Self::adjust_outstanding_earnings(env, token, -amount);
         // Also decrement the per-instructor total earnings accumulator
         let total_key = DataKey::InstructorTotalEarnings(instructor.clone());
         let current_total: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
@@ -6791,68 +6814,6 @@ impl SorobanLardContract {
             (Symbol::new(&env, "dispute_escalated"), course_id.clone()),
             (caller, course_id, config.fee_per_case),
         );
-    }
-
-    /// Read-only query for the pending certificate revocation challenge.
-    ///
-    /// Returns the challenge status and deadline for a certificate, or `None`
-    /// when no challenge has ever been opened for it. This function performs no
-    /// storage writes; it only reads the challenge record and extends its TTL.
-    ///
-    /// Authorization mirrors `get_certificate`: only the certificate holder
-    /// (student), the course instructor, or an admin may query the challenge.
-    /// Any other caller panics with "unauthorized".
-    ///
-    /// # Arguments
-    /// - `caller`         — address querying the challenge (must sign)
-    /// - `certificate_id` — the certificate whose challenge is being queried
-    ///
-    /// # Returns
-    /// - `Some(RevocationChallengeInfo { status, deadline })` when a challenge
-    ///   record exists. `status` is `Open` while the challenge window is active,
-    ///   `Completed` once it has been finalized, and `None` if the record exists
-    ///   but carries no active status. `deadline` is the ledger sequence at which
-    ///   an open challenge can be finalized.
-    /// - `None` when no challenge has been opened for the certificate.
-    pub fn get_revocation_challenge(
-        env: Env,
-        caller: Address,
-        certificate_id: String,
-    ) -> Option<RevocationChallengeInfo> {
-        caller.require_auth();
-
-        let certificate = Self::get_certificate_internal(&env, &certificate_id)
-            .unwrap_or_else(|| panic!("certificate not found"));
-
-        let is_admin = Self::is_admin(&env, &caller);
-        let is_holder = caller == certificate.student;
-        let is_instructor = match Self::get_course_internal(&env, &certificate.course_id) {
-            Some(course) => caller == course.instructor,
-            None => false,
-        };
-
-        if !is_admin && !is_holder && !is_instructor {
-            panic!("unauthorized");
-        }
-
-        env.storage()
-            .instance()
-            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
-
-        let challenge_key = DataKey::RevocationChallenge(certificate_id.clone());
-        let challenge: Option<RevocationChallenge> =
-            env.storage().persistent().get(&challenge_key);
-
-        match challenge {
-            None => None,
-            Some(challenge) => {
-                Self::extend_persistent_ttl(&env, &challenge_key);
-                Some(RevocationChallengeInfo {
-                    status: challenge.status,
-                    deadline: challenge.deadline,
-                })
-            }
-        }
     }
 
     /// Retrieve a persistent arbitration case record.

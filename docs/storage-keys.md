@@ -92,6 +92,7 @@ by users, courses, enrollments, or certificates must be persistent.
 | `InstructorRegisteredKey { instructor }` | Persistent | Standalone key; one flag per instructor recording registry membership, so `register_course` avoids scanning `InstructorRegistry`. |
 | `DataKey2::HighValueCourseThreshold` | Instance | Singleton global config. |
 | `DataKey2::HighValueCourseApproval(String)` | Instance | Short-lived per-course co-signature state (transient governance step). |
+| `DataKey2::OutstandingEarnings(Address)` | Persistent | One total per token of unwithdrawn instructor earnings; caps `withdraw_tokens`. |
 
 ## Revocation challenge queries
 

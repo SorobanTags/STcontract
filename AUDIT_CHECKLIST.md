@@ -34,7 +34,7 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 - [ ] `resolve_arbitration` is a single-admin action that moves funds. Decide whether that is acceptable.
 
 ### 1.4 Emergency sweep — `withdraw_tokens`
-- [ ] Both admins together can sweep **any** amount of any token held by the contract, including unwithdrawn `InstructorEarnings` and open arbitration fees. Decide whether to subtract outstanding obligations before a sweep, or document it as an emergency-only power. — #230
+- [ ] Both admins together can sweep only the balance above outstanding `InstructorEarnings` (#189). Open arbitration fees are **not** subtracted; decide whether they should be. — #230
 - [ ] Zero or negative amounts are rejected before the token is called (#236). The same admin signing twice is rejected. — INV-08
 
 ### 1.5 Instructor withdrawals — `withdraw_earnings`, `credit_instructor_earnings`, `debit_instructor_earnings`
