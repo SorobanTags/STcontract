@@ -22,10 +22,12 @@ and update the backend mapping in the same PR.
 | Unauthorized caller (missing/invalid admin or instructor signature) | You are not allowed to perform this action. | `403` `FORBIDDEN` |
 | `invalid instructor signature` (instructor signature missing or mismatched during certificate issuance) | You are not allowed to issue this certificate; the instructor signature could not be verified. No certificate record is created and no `certificate_issued` event is emitted. | `403` `FORBIDDEN` |
 | `student is blocked` | Your account has been blocked by the platform; you cannot enroll, complete, or receive certificates. | `403` `STUDENT_BLOCKED` |
+| `instructor is frozen` | This instructor has been frozen by the platform; their courses cannot be registered, updated, or enrolled in. | `403` `INSTRUCTOR_FROZEN` |
+| `fee_bps cannot exceed 10000` | The platform fee cannot be more than 100% of the payment. | `400` `INVALID_FEE_CONFIG` |
 | Course not found / unknown course id | The requested course does not exist. | `404` `COURSE_NOT_FOUND` |
 | Course not active (pending, paused, or archived) | This course is not currently open for enrollment. | `409` `COURSE_NOT_ACTIVE` |
 | Platform paused | Enrollments are temporarily disabled platform-wide. | `503` `PLATFORM_PAUSED` |
-| Token not approved | This payment token is not accepted. | `400` `TOKEN_NOT_APPROVED` |
+| `course token is not approved` (token not approved) | This payment token is not accepted. | `400` `TOKEN_NOT_APPROVED` |
 | `invalid token: decimals() call failed` | This token does not implement the expected SAC interface, so it cannot be accepted. | `400` `INVALID_TOKEN` |
 | `invalid token: decimal precision must be 7 (found N)` | This token does not use 7-decimal precision and cannot be accepted. | `400` `INVALID_TOKEN` |
 | `invalid token: balance() call failed` | This token does not implement the expected SAC interface, so it cannot be accepted. | `400` `INVALID_TOKEN` |
