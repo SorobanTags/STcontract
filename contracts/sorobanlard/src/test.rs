@@ -16385,3 +16385,22 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// #5: a frozen instructor must not be able to hand a course to a fresh
+// address. `transfer_course` checks `is_instructor_frozen_internal` and
+// panics with "instructor is frozen" (policy: frozen = no ownership transfer).
+#[test]
+fn test_frozen_instructor_cannot_transfer_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "FROZEN-TRANSFER-1");
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, &course_id, 100_000_000,
+    );
+
+    client.freeze_instructor(&admin, &instructor);
+    let new_instructor = Address::generate(&env);
+
+    let result = client.try_transfer_course(&instructor, &admin, &course_id, &new_instructor);
+    assert!(result.is_err(), "frozen instructor must not transfer a course");
+}
