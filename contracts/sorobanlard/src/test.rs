@@ -16385,3 +16385,133 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// INIT DOUBLE-CALL TESTS (#165)
+// ============================================================
+
+#[test]
+#[should_panic(expected = "contract already initialized")]
+fn test_init_rejects_second_call_165() {
+    let (env, contract_id, _token_id, admin, sec_admin, treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    // Second init must panic — contract is already initialized by setup()
+    client.init(
+        &admin,
+        &sec_admin,
+        &treasury,
+        &20u32,
+        &50u32,
+        &1000u32,
+        &17_280u32,
+    );
+}
+
+#[test]
+fn test_init_second_call_leaves_config_unchanged_165() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Record config set by setup()
+    let fee_before = client.get_platform_fee(&admin);
+
+    // Attempt a second init with different values — must panic without altering state
+    let result = client.try_init(
+        &admin,
+        &sec_admin,
+        &Address::generate(&env),
+        &99u32,
+        &1u32,
+        &1u32,
+        &1u32,
+    );
+    assert!(result.is_err(), "second init must be rejected");
+
+    // Config must be unchanged
+    assert_eq!(client.get_platform_fee(&admin), fee_before);
+}
+
+// ============================================================
+// UNPAUSE_PLATFORM RESTORES OPERATION TESTS (#167)
+// ============================================================
+
+#[test]
+fn test_unpause_platform_restores_enroll_167() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-UNPAUSE-167",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    // Pause then unpause
+    client.pause_platform(&admin);
+    client.unpause_platform(&admin);
+
+    // Enrollment must succeed after unpause
+    client.enroll(&student, &String::from_str(&env, "COURSE-UNPAUSE-167"));
+    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-UNPAUSE-167")));
+}
+
+#[test]
+fn test_unpause_platform_emits_event_167() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.pause_platform(&admin);
+    client.unpause_platform(&admin);
+
+    assert!(has_event(&env, &contract_id, "platform_unpaused"));
+    let event_admin: Address = last_event_val(&env, &contract_id, "platform_unpaused")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(event_admin, admin);
+}
+
+// ============================================================
+// UPDATE_TREASURY REJECTION AND EVENT TESTS (#168)
+// ============================================================
+
+#[test]
+#[should_panic(expected = "treasury cannot be the contract address")]
+fn test_update_treasury_rejects_contract_address_168() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    // The contract address itself must be rejected
+    client.update_treasury(&admin, &sec_admin, &contract_id);
+}
+
+#[test]
+fn test_update_treasury_emits_event_with_old_and_new_168() {
+    let (env, contract_id, _token_id, admin, sec_admin, treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let new_treasury = Address::generate(&env);
+    client.update_treasury(&admin, &sec_admin, &new_treasury);
+
+    assert!(has_event(&env, &contract_id, "treasury_updated"));
+
+    let (old_t, new_t, ev_admin1, _ev_admin2, _ledger, _effective): (
+        Address,
+        Address,
+        Address,
+        Address,
+        u32,
+        u32,
+    ) = last_event_val(&env, &contract_id, "treasury_updated")
+        .try_into_val(&env)
+        .unwrap();
+
+    assert_eq!(old_t, treasury);
+    assert_eq!(new_t, new_treasury);
+    assert_eq!(ev_admin1, admin);
+}
