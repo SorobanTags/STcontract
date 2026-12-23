@@ -65,8 +65,15 @@ Convention:
   certificate index: records remain queryable, revoked flags are set, and the
   reported count is exact.
 
+- Regression tests for resuming `bulk_revoke_certificates_paged` from its
+  returned cursor, rejected escalations, single payout of the arbitration fee,
+  and early `claim_arbitration_timeout` calls (#194, #195, #196, #197).
+
 ### Changed
 
+- `escalate_to_arbitration` now rejects disputes an admin has already resolved
+  and enrollments that were refunded (#195). Cases that timed out can still be
+  escalated again.
 - Documented the fee-split rounding rule: `platform_amount = price * pct / 100`
   truncates, and the division remainder is retained by the instructor share, so
   the two shares always sum to the exact paid amount.

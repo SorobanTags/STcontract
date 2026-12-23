@@ -38,6 +38,9 @@ and update the backend mapping in the same PR.
 | Certificate revoked | This certificate has been revoked and is no longer valid. | `410` `CERTIFICATE_REVOKED` |
 | Insufficient instructor earnings for refund | The refund cannot be processed because instructor funds are unavailable. | `409` `REFUND_UNAVAILABLE` |
 | Arbitration already resolved / not open | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
+| `arbitration case already resolved for this dispute` | An admin has already ruled on this dispute; it cannot be escalated again. | `409` `ARBITRATION_ALREADY_RESOLVED` |
+| `enrollment already refunded` (escalating a refunded enrollment) | This enrollment was refunded, so there is nothing left to dispute. | `409` `ENROLLMENT_REFUNDED` |
+| `arbitration timeout has not elapsed` | The admins still have time to rule on this dispute; the fee cannot be reclaimed yet. | `409` `ARBITRATION_TIMEOUT_ACTIVE` |
 | Upgrade timelock not elapsed | The contract upgrade is still within its review window. | `409` `UPGRADE_TIMELOCK_ACTIVE` |
 | Treasury update still pending | The new treasury address is not yet active. | `409` `TREASURY_UPDATE_PENDING` |
 | Any other unexpected panic | Something went wrong processing your request. | `500` `CONTRACT_ERROR` |
