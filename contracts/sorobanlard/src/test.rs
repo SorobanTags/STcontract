@@ -16385,3 +16385,73 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+#[test]
+fn regression_operation_budgets() {
+    for size in [1, 5] {
+        let (env, id, token_id, admin, _, _, instructor) = setup();
+        let c = SorobanLardContractClient::new(&env, &id);
+        let student = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+        let mut ids = soroban_sdk::Vec::new(&env);
+        for i in 0..size {
+            let name = format!("BENCH-COURSE-{i}");
+            register_and_approve_course(
+                &env,
+                &c,
+                &token_id,
+                &admin,
+                &instructor,
+                &name,
+                100_000_000,
+            );
+            ids.push_back(String::from_str(&env, &name));
+        }
+        let measure = |name: &str| {
+            let b = env.cost_estimate().budget();
+            let used = (b.cpu_instruction_cost(), b.memory_bytes_cost());
+            // CI allows 5% above measured CPU instructions and memory bytes.
+            let (cpu, memory) = match (name, size) {
+                ("bundle", 1) => (1034124u64, 176289u64),
+                ("withdraw", 1) => (277771u64, 59154u64),
+                ("issue", 1) => (486639u64, 89477u64),
+                ("revoke", 1) => (288189u64, 45361u64),
+                ("bundle", 5) => (5168557u64, 914967u64),
+                ("withdraw", 5) => (327212u64, 82002u64),
+                ("issue", 5) => (600993u64, 138317u64),
+                ("revoke", 5) => (798243u64, 146233u64),
+                _ => panic!(),
+            };
+            assert!(used.0 <= cpu * 105 / 100 && used.1 <= memory * 105 / 100);
+            std::println!("cost {name} {size} {} {}", used.0, used.1);
+        };
+        env.cost_estimate().budget().reset_unlimited();
+        c.bundle_enroll(&student, &ids);
+        measure("bundle");
+        env.cost_estimate().budget().reset_unlimited();
+        c.withdraw_earnings(&instructor, &token_id, &0);
+        measure("withdraw");
+        let key = ids.get(0).unwrap();
+        for i in 0..size {
+            let recipient = if i == 0 {
+                student.clone()
+            } else {
+                mint_and_enroll_student(&env, &c, &token_id, "BENCH-COURSE-0")
+            };
+            c.mark_completed(&admin, &recipient, &key, &None);
+            let reference = get_enrollment_ref(&env, &c, &recipient, "BENCH-COURSE-0");
+            let cert = String::from_str(&env, &format!("CERT-BENCH-{i}"));
+            env.cost_estimate().budget().reset_unlimited();
+            c.issue_certificate(
+                &admin, &recipient, &key, &cert, &key, &reference, &None, &None,
+            );
+            if i == size - 1 {
+                measure("issue");
+            }
+        }
+        env.cost_estimate().budget().reset_unlimited();
+        let count = c.bulk_revoke_course_certificates(&admin, &key);
+        measure("revoke");
+        assert_eq!(count, size);
+    }
+}
