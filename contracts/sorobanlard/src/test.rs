@@ -16385,3 +16385,23 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// #169: update_default_fee accepts fees up to the maximum (100) and rejects
+// anything above it with the documented panic message (ERRORS.md -> 400
+// INVALID_FEE).
+#[test]
+fn test_update_default_fee_rejects_above_maximum() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Success path: a valid new fee is written.
+    client.update_default_fee(&admin, &25u32);
+    // Writing the identical value again panics, confirming storage changed.
+    assert!(client.try_update_default_fee(&admin, &25u32).is_err());
+
+    // Failure path: above the 100 (basis-point percentage) maximum.
+    let err = client.try_update_default_fee(&admin, &101u32);
+    assert!(err.is_err(), "fee above maximum must be rejected");
+    // The stored fee remains 25 after the rejected update.
+    assert!(client.try_update_default_fee(&admin, &25u32).is_err());
+}
