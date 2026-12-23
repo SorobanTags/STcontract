@@ -16385,3 +16385,46 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// #6: archiving a course between pages must not skip or duplicate an active
+// course. Offset-based pagination is pinned by this test so a regression that
+// silently shifts the catalog is caught.
+#[test]
+fn test_list_courses_pagination_stable_across_archive() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let ids: soroban_sdk::Vec<String> = soroban_sdk::Vec::from_array(
+        &env,
+        [
+            String::from_str(&env, "ARCHIVE-PAGE-1"),
+            String::from_str(&env, "ARCHIVE-PAGE-2"),
+            String::from_str(&env, "ARCHIVE-PAGE-3"),
+            String::from_str(&env, "ARCHIVE-PAGE-4"),
+        ],
+    );
+    for i in 0..ids.len() {
+        register_and_approve_course(
+            &env, &client, &token_id, &admin, &instructor, &ids.get(i).unwrap(), 100_000_000,
+        );
+    }
+
+    let page_size = 2u32;
+    let first_page = client.list_courses(&0u32, &page_size);
+
+    // Archive a course between page 1 and page 2.
+    client.archive_course(&admin, &sec_admin, &ids.get(1).unwrap(), &None);
+    let second_page = client.list_courses(&first_page.len(), &page_size);
+
+    // Every originally-active course other than the archived one appears once.
+    let expected = 3u32;
+    let mut seen = soroban_sdk::Vec::new(&env);
+    for page in [first_page, second_page] {
+        for id in page.iter() {
+            assert!(!seen.contains(&id), "course duplicated across pages: {id:?}");
+            seen.push_back(id);
+        }
+    }
+    assert_eq!(seen.len(), expected, "an active course was skipped");
+    assert!(!seen.contains(&ids.get(1).unwrap()), "archived course should be omitted");
+}
