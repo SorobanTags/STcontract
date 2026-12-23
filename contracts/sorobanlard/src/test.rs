@@ -7292,6 +7292,82 @@ fn test_batch_enroll_blocked_during_platform_pause() {
 }
 
 // ============================================================
+// PAUSE PLATFORM BLOCKS REGISTER / WITHDRAW TESTS (#166)
+// ============================================================
+
+#[test]
+#[should_panic(expected = "platform is paused")]
+fn test_register_course_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.pause_platform(&admin);
+
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-PAUSE-REG"),
+        &100_000_000i128,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+}
+
+#[test]
+#[should_panic(expected = "platform is paused")]
+fn test_withdraw_earnings_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Register and approve course so instructor earns fees
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PAUSE-WD",
+        100_000_000,
+    );
+
+    // Student enrolls so instructor has earnings
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    client.enroll(&student, &String::from_str(&env, "COURSE-PAUSE-WD"));
+
+    // Pause the platform
+    client.pause_platform(&admin);
+
+    // Withdraw should be rejected while paused
+    client.withdraw_earnings(&instructor, &token_id, &0i128);
+}
+
+#[test]
+#[should_panic(expected = "platform is paused")]
+fn test_enroll_blocked_during_platform_pause_166() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PAUSE-ENR",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.pause_platform(&admin);
+    client.enroll(&student, &String::from_str(&env, "COURSE-PAUSE-ENR"));
+}
+
+// ============================================================
 // PLATFORM ENROLLMENT CAP TESTS (#128)
 // ============================================================
 
