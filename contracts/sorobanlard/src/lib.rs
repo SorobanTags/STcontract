@@ -2365,6 +2365,22 @@ impl SorobanLardContract {
             }
         }
 
+        // Traverse iteratively so long prerequisite chains do not consume the call stack.
+        let mut pending = prerequisite_course_ids.clone();
+        let mut seen = soroban_sdk::Map::<String, bool>::new(&env);
+        while let Some(id) = pending.pop_back() {
+            if id == course_id {
+                panic!("prerequisite cycle");
+            }
+            if seen.contains_key(id.clone()) {
+                continue;
+            }
+            seen.set(id.clone(), true);
+            if let Some(parent) = Self::get_course_internal(&env, &id) {
+                pending.append(&parent.prerequisite_course_ids);
+            }
+        }
+
         course.prerequisite_course_ids = prerequisite_course_ids.clone();
         course.last_updated_ledger = env.ledger().sequence();
         env.storage()
