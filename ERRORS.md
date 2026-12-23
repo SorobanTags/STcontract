@@ -40,6 +40,11 @@ and update the backend mapping in the same PR.
 | Arbitration already resolved / not open | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Upgrade timelock not elapsed | The contract upgrade is still within its review window. | `409` `UPGRADE_TIMELOCK_ACTIVE` |
 | Treasury update still pending | The new treasury address is not yet active. | `409` `TREASURY_UPDATE_PENDING` |
+| `course review period has not elapsed` | This course is still in its review period and cannot be approved yet. | `409` `REVIEW_PERIOD_ACTIVE` |
+| `minimum enrollment duration has not elapsed` | You have not been enrolled long enough to complete this course. | `409` `MIN_DURATION_NOT_ELAPSED` |
+| `refund window has expired` | The period for requesting a refund on this enrollment has ended. | `409` `REFUND_WINDOW_EXPIRED` |
+| `revocation challenge period out of bounds` | The challenge period must be between 1 and 518,400 ledgers. | `400` `INVALID_CHALLENGE_PERIOD` |
+| `revocation challenge period has expired` | The period for challenging this certificate revocation has ended. | `409` `CHALLENGE_PERIOD_EXPIRED` |
 | Any other unexpected panic | Something went wrong processing your request. | `500` `CONTRACT_ERROR` |
 
 ## Approved-token validation

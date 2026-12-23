@@ -832,6 +832,14 @@ contract_data_key! {
         /// (instructor, token) pair. Written by `withdraw_earnings()` on every
         /// successful payout. Read by `get_withdrawal_history()`.
         WithdrawalHistory(Address, Address),
+        /// Minimum review delay in force when a course was registered. Absent
+        /// for courses registered before this key existed, which fall back to
+        /// the live `MinReviewDelay`.
+        CourseReviewDelay(String),
+        /// Refund window in force when a (student, course) enrollment was
+        /// created. Absent for enrollments created before this key existed,
+        /// which fall back to the live `RefundWindow`.
+        EnrollmentRefundWindow(Address, String),
     }
 }
 
@@ -922,6 +930,9 @@ impl SorobanLardContract {
     /// Default revocation challenge period in ledger sequences
     /// (~17,280 ledgers ≈ 1 day at 5s/ledger).
     const DEFAULT_REVOCATION_CHALLENGE_PERIOD: u32 = 17_280;
+    /// Upper bound accepted by `set_revocation_challenge_period`, in ledger
+    /// sequences (~518,400 ledgers ≈ 30 days at 5s/ledger).
+    pub(crate) const MAX_REVOCATION_CHALLENGE_PERIOD: u32 = 518_400;
     /// Maximum number of course IDs allowed in a single `batch_enroll()` call.
     pub(crate) const MAX_BATCH_SIZE: u32 = 50;
     /// Maximum number of course IDs returned by a single `list_courses()` call.
@@ -1387,6 +1398,14 @@ impl SorobanLardContract {
         env.storage().persistent().set(&course_key, &course);
         Self::extend_persistent_ttl(&env, &course_key);
 
+        // Pin the review delay so later config changes only affect courses
+        // submitted after them.
+        let review_delay_key = DataKey2::CourseReviewDelay(course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&review_delay_key, &Self::get_min_review_delay(env.clone()));
+        Self::extend_persistent_ttl(&env, &review_delay_key);
+
         let instructor_ref_key = DataKey::CourseInstructorRef(course_id.clone());
         env.storage()
             .persistent()
@@ -1520,11 +1539,12 @@ impl SorobanLardContract {
         let mut course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| panic!("course not found"));
 
+        // Use the delay pinned at registration, not the live config.
         let delay = env
             .storage()
-            .instance()
-            .get::<DataKey, u32>(&DataKey::MinReviewDelay)
-            .unwrap_or(0);
+            .persistent()
+            .get::<DataKey2, u32>(&DataKey2::CourseReviewDelay(course_id.clone()))
+            .unwrap_or_else(|| Self::get_min_review_delay(env.clone()));
 
         let elapsed = env
             .ledger()
@@ -3119,6 +3139,7 @@ impl SorobanLardContract {
             env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
         );
+        Self::pin_refund_window(env, student, course_id);
 
         // Update course stats
         course.total_enrollments = course
@@ -3313,6 +3334,7 @@ impl SorobanLardContract {
             env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
         );
+        Self::pin_refund_window(env, student, course_id);
 
         course.total_enrollments = course
             .total_enrollments
@@ -3536,6 +3558,7 @@ impl SorobanLardContract {
             .persistent()
             .set(&enrollment_key, &new_enrollment);
         Self::extend_persistent_ttl(&env, &enrollment_key);
+        Self::pin_refund_window(&env, &student, &course_id);
 
         course.total_enrollments = course
             .total_enrollments
@@ -5053,7 +5076,9 @@ impl SorobanLardContract {
             .unwrap_or(0)
     }
 
-    /// Update the minimum review delay (in ledger sequences)
+    /// Update the minimum review delay (in ledger sequences). Each course
+    /// keeps the delay in force when it was registered. The post-init
+    /// governance window in `approve_course` always uses the live value.
     pub fn update_min_review_delay(env: Env, admin: Address, delay: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_min_review_delay");
@@ -5109,7 +5134,8 @@ impl SorobanLardContract {
             .unwrap_or(0)
     }
 
-    /// Update the refund window (in ledger sequences)
+    /// Update the refund window (in ledger sequences). Existing enrollments
+    /// keep the window in force when they were created.
     pub fn update_refund_window(env: Env, admin: Address, window: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_refund_window");
@@ -5136,10 +5162,15 @@ impl SorobanLardContract {
 
     /// Update the revocation challenge period (in ledger sequences).
     /// This is the window during which a certificate holder may dispute
-    /// a pending revocation after `revoke_certificate` is called.
+    /// a pending revocation after `revoke_certificate` is called. Must be
+    /// between 1 and `MAX_REVOCATION_CHALLENGE_PERIOD`; revocations already
+    /// pending keep their original deadline.
     pub fn set_revocation_challenge_period(env: Env, admin: Address, period: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_revocation_challenge_period");
+        if period == 0 || period > Self::MAX_REVOCATION_CHALLENGE_PERIOD {
+            panic!("revocation challenge period out of bounds");
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -5200,11 +5231,15 @@ impl SorobanLardContract {
             }
         }
 
+        // Use the window pinned at enrollment, not the live config.
         let refund_window = env
             .storage()
-            .instance()
-            .get::<DataKey, u32>(&DataKey::RefundWindow)
-            .unwrap_or(1000);
+            .persistent()
+            .get::<DataKey2, u32>(&DataKey2::EnrollmentRefundWindow(
+                student.clone(),
+                course_id.clone(),
+            ))
+            .unwrap_or_else(|| Self::get_refund_window(env.clone()));
 
         let elapsed = env
             .ledger()
@@ -6236,6 +6271,14 @@ impl SorobanLardContract {
     /// `PERSISTENT_TTL_THRESHOLD`, so a call on an entry that is still
     /// healthy does not change its expiry. SDK 22 has no getter for the
     /// remaining TTL, so the check cannot be made in the contract itself.
+    fn pin_refund_window(env: &Env, student: &Address, course_id: &String) {
+        let key = DataKey2::EnrollmentRefundWindow(student.clone(), course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&key, &Self::get_refund_window(env.clone()));
+        Self::extend_persistent_ttl(env, &key);
+    }
+
     fn extend_persistent_ttl<K>(env: &Env, key: &K)
     where
         K: IntoVal<Env, Val>,

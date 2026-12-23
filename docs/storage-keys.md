@@ -92,6 +92,8 @@ by users, courses, enrollments, or certificates must be persistent.
 | `InstructorRegisteredKey { instructor }` | Persistent | Standalone key; one flag per instructor recording registry membership, so `register_course` avoids scanning `InstructorRegistry`. |
 | `DataKey2::HighValueCourseThreshold` | Instance | Singleton global config. |
 | `DataKey2::HighValueCourseApproval(String)` | Instance | Short-lived per-course co-signature state (transient governance step). |
+| `DataKey2::CourseReviewDelay(String)` | Persistent | Review delay pinned at registration; one record per course. |
+| `DataKey2::EnrollmentRefundWindow(Address, String)` | Persistent | Refund window pinned at enrollment; one record per enrollment. |
 
 ## Revocation challenge queries
 
