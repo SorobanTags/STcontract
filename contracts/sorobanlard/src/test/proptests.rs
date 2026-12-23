@@ -292,6 +292,7 @@ proptest! {
     ) {
         let e = enroll_with(price, token_fee, course_fee_pct);
         let client = SorobanLardContractClient::new(&e.env, &e.contract_id);
+        let token_client = token::Client::new(&e.env, &e.token_id);
 
         let enrollment = client
             .get_enrollment(&e.student, &e.student, &e.course_id)
@@ -318,20 +319,6 @@ proptest! {
             instructor
         );
         prop_assert_eq!(client.get_instructor_total_earnings(&e.instructor), instructor);
-    }
-
-    /// `withdraw_earnings()` moves exactly the requested amount (or the full
-    /// balance for `amount = 0`), never leaves a negative balance, and
-    /// rejects over-withdrawals and negative amounts.
-    #[test]
-    fn prop_withdraw_earnings_conserves_value(
-        price in course_price(),
-        token_fee in fee_bps(),
-        withdraw_permille in 0u32..=1_000,
-        over_by in 1i128..=i128::MAX / 2,
-        negative in i128::MIN..0i128,
-    ) {
-        let e = enroll_with(pric
     }
 
     /// `withdraw_earnings()` moves exactly the requested amount (or the full
@@ -483,7 +470,6 @@ proptest! {
             client.get_instructor_earnings(&instructor, &token_id),
             enrollment_zero.instructor_amount
         );
-    }
     }
 
     /// An approved refund returns exactly what was paid: the student is made

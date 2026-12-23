@@ -9067,7 +9067,7 @@ fn count_certificate_issued_events(env: &Env, contract_id: &Address) -> u32 {
             continue;
         }
         if let Some(topic0) = topics.get(0) {
-            if let Ok(sym) = Symbol::try_from_val(env, &topic0) {
+            if let Ok(sym) = TryIntoVal::<Env, Symbol>::try_into_val(&topic0, env) {
                 if sym == Symbol::new(env, "certificate_issued") {
                     count += 1;
                 }
@@ -9120,7 +9120,7 @@ fn test_issue_83_missing_instructor_signature_rejected() {
     );
 
     // No certificate record was written.
-    assert!(client.get_certificate(&admin, &cert_id).is_none());
+    assert!(client.try_get_certificate(&admin, &cert_id).is_err());
 
     // No certificate_issued event was emitted.
     assert_eq!(
@@ -9156,9 +9156,8 @@ fn test_issue_83_mismatched_instructor_signature_rejected() {
 
     let events_before = count_certificate_issued_events(&env, &contract_id);
 
-    // Authorized admin, but the supplied instructor signature is a
-    // different address than the course instructor.
-    let wrong_instructor = Address::generate(&env);
+    // Authorized admin, but the signature is not the course instructor's.
+    let wrong_signature = BytesN::from_array(&env, &[7u8; 64]);
     let res = client.try_issue_certificate(
         &admin,
         &student,
@@ -9167,7 +9166,7 @@ fn test_issue_83_mismatched_instructor_signature_rejected() {
         &String::from_str(&env, "Course"),
         &get_enrollment_ref(&env, &client, &student, "COURSE-SIG-MISMATCH"),
         &None,
-        &Some(wrong_instructor),
+        &Some(wrong_signature),
     );
     assert!(
         res.is_err(),
@@ -9175,7 +9174,7 @@ fn test_issue_83_mismatched_instructor_signature_rejected() {
     );
 
     // No certificate record was written.
-    assert!(client.get_certificate(&admin, &cert_id).is_none());
+    assert!(client.try_get_certificate(&admin, &cert_id).is_err());
 
     // No certificate_issued event was emitted.
     assert_eq!(
@@ -11703,7 +11702,7 @@ fn test_remove_approved_token_keeps_withdraw_earnings_working() {
 
     // The instructor can still withdraw earnings accrued before removal.
     let instructor_balance_before = token_client.balance(&instructor);
-    client.withdraw_earnings(&instructor, &token_id);
+    client.withdraw_earnings(&instructor, &token_id, &0);
 
     assert_eq!(
         token_client.balance(&instructor),
@@ -11742,7 +11741,7 @@ fn test_get_revocation_challenge_none_when_no_challenge() {
     );
 
     assert!(client
-        .get_revocation_challenge(&String::from_str(&env, "CERT-CHALLENGE-NONE"))
+        .get_revocation_challenge(&admin, &String::from_str(&env, "CERT-CHALLENGE-NONE"))
         .is_none());
 }
 
@@ -11779,7 +11778,7 @@ fn test_get_revocation_challenge_open_then_completed() {
     );
 
     // Open challenge: status Open with a deadline in the future.
-    let challenge = client.get_revocation_challenge(&cert_id).unwrap();
+    let challenge = client.get_revocation_challenge(&admin, &cert_id).unwrap();
     assert_eq!(challenge.status, RevocationChallengeStatus::Open);
     assert!(challenge.deadline > env.ledger().sequence());
 
@@ -11787,7 +11786,7 @@ fn test_get_revocation_challenge_open_then_completed() {
     env.ledger().with_mut(|l| {
         l.sequence_number = challenge.deadline;
     });
-    let challenge = client.get_revocation_challenge(&cert_id).unwrap();
+    let challenge = client.get_revocation_challenge(&admin, &cert_id).unwrap();
     assert_eq!(challenge.status, RevocationChallengeStatus::Completed);
 }
 
@@ -11819,8 +11818,7 @@ fn test_get_revocation_challenge_unauthorized() {
 
     // An unrelated caller must not be able to read the challenge status.
     let outsider = Address::generate(&env);
-    client.get_revocation_challenge(&String::from_str(&env, "CERT-CHALLENGE-AUTH"));
-    let _ = outsider;
+    client.get_revocation_challenge(&outsider, &String::from_str(&env, "CERT-CHALLENGE-AUTH"));
 }
 
 // ============================================================
@@ -12760,6 +12758,10 @@ fn test_invariant_inv07_arbitration_fee_custody_is_conserved() {
     let token_client = token::Client::new(&env, &token_id);
 
     let fee_per_case = 5_000_000i128;
+    // Fees in custody: whatever the contract holds beyond instructor earnings.
+    let pool_balance = || {
+        token_client.balance(&contract_id) - client.get_instructor_earnings(&instructor, &token_id)
+    };
 
     // --- Outcome 1: resolved for the student ---
     let student = setup_arbitration(
@@ -12774,7 +12776,7 @@ fn test_invariant_inv07_arbitration_fee_custody_is_conserved() {
     let course_id = String::from_str(&env, "COURSE-INV07-STUDENT");
 
     client.escalate_to_arbitration(&student, &course_id);
-    let pool_at_escalation = client.get_arbitration_pool_balance(&token_id);
+    let pool_at_escalation = pool_balance();
     assert_eq!(
         pool_at_escalation, fee_per_case,
         "escalation must move exactly the fee into the arbitration pool"
@@ -12793,7 +12795,7 @@ fn test_invariant_inv07_arbitration_fee_custody_is_conserved() {
     let student_after = token_client.balance(&student);
 
     assert_eq!(
-        client.get_arbitration_pool_balance(&token_id),
+        pool_balance(),
         0,
         "arbitration pool must be empty after a student-win resolution"
     );
@@ -12816,7 +12818,7 @@ fn test_invariant_inv07_arbitration_fee_custody_is_conserved() {
     let course_id2 = String::from_str(&env, "COURSE-INV07-INSTRUCTOR");
 
     client.escalate_to_arbitration(&student2, &course_id2);
-    let pool_at_escalation2 = client.get_arbitration_pool_balance(&token_id);
+    let pool_at_escalation2 = pool_balance();
     assert_eq!(
         pool_at_escalation2, fee_per_case,
         "escalation must move exactly the fee into the arbitration pool"
@@ -12835,7 +12837,7 @@ fn test_invariant_inv07_arbitration_fee_custody_is_conserved() {
     let instructor_after = token_client.balance(&instructor);
 
     assert_eq!(
-        client.get_arbitration_pool_balance(&token_id),
+        pool_balance(),
         0,
         "arbitration pool must be empty after an instructor-win resolution"
     );
@@ -12903,7 +12905,7 @@ fn test_waitlist_leave_non_member_rejected_preserves_queue() {
 
     let course_id_str = "COURSE-WAITLIST-NONMEMBER";
     let course_id = String::from_str(&env, course_id_str);
-    register_and_approve_course(
+    register_and_approve_capped_course(
         &env,
         &client,
         &token_id,
@@ -12911,11 +12913,12 @@ fn test_waitlist_leave_non_member_rejected_preserves_queue() {
         &instructor,
         course_id_str,
         1_000_000_000,
+        2,
     );
 
     // Fill the course to capacity so further students must join the waitlist.
     let course = client.get_course(&course_id).unwrap();
-    let capacity = course.max_capacity;
+    let capacity = course.max_capacity.unwrap();
     for _ in 0..capacity {
         mint_and_enroll_student(&env, &client, &token_id, course_id_str);
     }
@@ -12927,18 +12930,18 @@ fn test_waitlist_leave_non_member_rejected_preserves_queue() {
     client.join_waitlist(&first, &course_id);
     client.join_waitlist(&second, &course_id);
 
-    let queue_before = client.get_waitlist(&course_id);
+    let queue_before = client.get_waitlist(&course_id).unwrap();
     assert_eq!(queue_before.len(), 2);
 
     // A third student who never joined must not be able to leave the queue.
     let third = Address::generate(&env);
-    let result = client.try_waitlist_leave(&third, &course_id);
+    let result = client.try_leave_waitlist(&third, &course_id);
     assert!(
         result.is_err(),
         "waitlist_leave must reject a student who never joined the waitlist"
     );
 
-    let queue_after = client.get_waitlist(&course_id);
+    let queue_after = client.get_waitlist(&course_id).unwrap();
     assert_eq!(
         queue_after.len(),
         2,
@@ -15393,7 +15396,7 @@ fn test_set_fee_config_accepts_max_bps() {
     client.set_fee_config(&admin, &token_id, &10_000u32);
 
     assert_eq!(
-        client.get_fee_config(&token_id),
+        client.get_fee_config(&token_id).fee_bps,
         10_000u32,
         "set_fee_config must accept exactly 10_000 bps and store it"
     );
@@ -15799,19 +15802,10 @@ fn test_issue_certificate_rejects_duplicate_id() {
     assert_eq!(after.course_id, course_a);
 
     // No certificate was created for student B under that ID.
-    assert!(!client.verify_certificate_for_student(&student_b, &cert_id));
+    assert!(client.try_get_certificate(&student_b, &cert_id).is_err());
+    assert!(client.get_course_certificates(&course_b).is_empty());
 
-    // The student's certificate index contains exactly one entry for the ID.
-    let student_certs = client.get_student_certificates(&student_a);
-    let mut matches = 0u32;
-    for id in student_certs.iter() {
-        if id == cert_id {
-            matches += 1;
-        }
-    }
-    assert_eq!(matches, 1, "student index must hold exactly one entry");
-
-    // The course's certificate index also contains exactly one entry.
+    // The course's certificate index contains exactly one entry.
     let course_certs = client.get_course_certificates(&course_a);
     let mut course_matches = 0u32;
     for id in course_certs.iter() {
@@ -16030,18 +16024,13 @@ fn test_current_wasm_hash_none_before_first_upgrade() {
     assert_eq!(client.get_current_wasm_hash(), None);
 }
 
-// ============================================================
-        "COURSE-WD74B",
-        price,
-    );
-    let course_id = String::from_str(&env, "COURSE-WD74B");
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &course_id);
+/// #74 — Withdrawal history is append-only and stable across reads.
+#[test]
+fn test_withdrawal_history_is_immutable() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let price: i128 = 100_000_000;
 
-    client.withdraw_earnings(&instructor, &token_id, &0);
-
-    let snapshot = client.get_wi
     register_and_approve_course(
         &env,
         &client,
@@ -16069,11 +16058,32 @@ fn test_current_wasm_hash_none_before_first_upgrade() {
     // The contract has no `clear_withdrawal_history` or similar endpoint;
     // confirm the entry count has not changed.
     assert_eq!(client.get_withdrawal_history(&instructor, &token_id).len(), 1);
+}
 
-    // --- Additional tests from upstream ---
-    let course_id = String::from_str(&env, "COURSE-ALL-MISSING");
+/// Like `last_event_val`, but also returns the event topics.
+fn find_event(env: &Env, contract_id: &Address, name: &str) -> (soroban_sdk::Vec<Val>, Val) {
+    for (contract, topics, data) in env.events().all().iter().rev() {
+        if contract != *contract_id {
+            continue;
+        }
+        let sym: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
+        if sym == Symbol::new(env, name) {
+            return (topics, data);
+        }
+    }
+    panic!("event {} not found", name);
+}
+
+/// #69 — Refund events keep stable topics and payload schemas.
+#[test]
+fn test_refund_event_payloads_are_stable() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let price: i128 = 1_000_000_000;
     let student = Address::generate(&env);
-    enroll_and_certify(
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
         &env,
         &client,
         &token_id,
@@ -16297,6 +16307,38 @@ fn test_register_course_category_too_long_panics() {
     );
 }
 
+fn register_and_approve_capped_course(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+    course_id: &str,
+    price: i128,
+    cap: u32,
+) {
+    client.register_course(
+        instructor,
+        &String::from_str(env, course_id),
+        &price,
+        token_id,
+        &0u32,
+        &Some(cap),
+        &BytesN::from_array(env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(env),
+    );
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 1;
+    });
+    client.approve_course(admin, &String::from_str(env, course_id));
+}
+
+fn funded_student(env: &Env, token_id: &Address) -> Address {
+    let s = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&s, &100_000_000_000);
+    s
+}
+
 #[test]
 fn test_enroll_rejected_at_capacity_no_side_effects() {
     let (env, contract_id, token_id, admin, _sec, treasury, instructor) = setup();
@@ -16384,4 +16426,207 @@ fn test_capacity_released_after_refund() {
     // And the course is full again.
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
+}
+
+// ============================================================
+// REFUND & WITHDRAWAL GUARDS (#186, #187, #188, #189)
+// ============================================================
+
+/// Run `f`, assert it panics with a message containing `expected`, and assert
+/// that ERRORS.md documents that message with the given API error `code`.
+fn assert_documented_panic(expected: &str, code: &str, f: impl FnOnce()) {
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .expect_err("call should have panicked");
+    let msg = err
+        .downcast_ref::<std::string::String>()
+        .cloned()
+        .or_else(|| err.downcast_ref::<&str>().map(|s| std::string::String::from(*s)))
+        .unwrap_or_default();
+    assert!(msg.contains(expected), "unexpected panic message: {msg}");
+
+    let row = include_str!("../../../ERRORS.md")
+        .lines()
+        .find(|l| l.starts_with(&format!("| `{expected}`")))
+        .unwrap_or_else(|| panic!("`{expected}` is not documented in ERRORS.md"));
+    assert!(row.contains(&format!("`{code}`")), "wrong error code: {row}");
+}
+
+/// #186 — the last ledger inside the window is accepted; the first one
+/// outside it is rejected and leaves no request behind.
+#[test]
+fn test_issue186_request_refund_enforces_window() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &10u32);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "ISSUE-186", 1_000_000_000,
+    );
+    let cid = String::from_str(&env, "ISSUE-186");
+    let on_time = funded_student(&env, &token_id);
+    let late = funded_student(&env, &token_id);
+    client.enroll(&on_time, &cid);
+    client.enroll(&late, &cid);
+
+    env.ledger().with_mut(|l| l.sequence_number += 9);
+    client.request_refund(&on_time, &cid);
+    assert_eq!(
+        client.get_refund_request(&on_time, &cid).unwrap().status,
+        RefundStatus::Pending
+    );
+
+    env.ledger().with_mut(|l| l.sequence_number += 1);
+    assert_documented_panic("refund window has expired", "REFUND_WINDOW_EXPIRED", || {
+        client.request_refund(&late, &cid)
+    });
+    assert!(client.get_refund_request(&late, &cid).is_none());
+    assert!(client.is_enrolled(&late, &cid));
+}
+
+/// #187 — the student gets back exactly what they paid, and only that
+/// enrollment's share leaves the instructor's earnings.
+#[test]
+fn test_issue187_process_refund_returns_exact_amount() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token = token::Client::new(&env, &token_id);
+    // Not divisible by 100, so the split has a rounding remainder.
+    let price: i128 = 1_000_000_033;
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "ISSUE-187", price,
+    );
+    let cid = String::from_str(&env, "ISSUE-187");
+    let refunded = funded_student(&env, &token_id);
+    let staying = funded_student(&env, &token_id);
+    let start = token.balance(&refunded);
+
+    client.enroll(&staying, &cid);
+    let earnings_before = client.get_instructor_earnings(&instructor, &token_id);
+    let treasury_before = token.balance(&treasury);
+    client.enroll(&refunded, &cid);
+    assert_eq!(token.balance(&refunded), start - price);
+
+    client.request_refund(&refunded, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &refunded, &cid, &true);
+
+    assert_eq!(token.balance(&refunded), start);
+    assert_eq!(token.balance(&treasury), treasury_before);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        earnings_before
+    );
+    assert_eq!(token.balance(&contract_id), earnings_before);
+}
+
+/// #187 — a refund the instructor's earnings can't cover changes nothing.
+#[test]
+fn test_issue187_process_refund_fails_when_earnings_withdrawn() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token = token::Client::new(&env, &token_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "ISSUE-187B", 1_000_000_000,
+    );
+    let cid = String::from_str(&env, "ISSUE-187B");
+    let student = funded_student(&env, &token_id);
+    client.enroll(&student, &cid);
+    client.request_refund(&student, &cid);
+    client.withdraw_earnings(&instructor, &token_id, &0);
+
+    let student_before = token.balance(&student);
+    let treasury_before = token.balance(&treasury);
+    env.mock_all_auths_allowing_non_root_auth();
+    assert_documented_panic(
+        "insufficient instructor earnings for refund",
+        "REFUND_UNAVAILABLE",
+        || client.process_refund(&admin, &student, &cid, &true),
+    );
+    assert_eq!(token.balance(&student), student_before);
+    assert_eq!(token.balance(&treasury), treasury_before);
+    assert!(client.is_enrolled(&student, &cid));
+    assert_eq!(
+        client.get_refund_request(&student, &cid).unwrap().status,
+        RefundStatus::Pending
+    );
+}
+
+/// #188 — an amount can be withdrawn while it is credited; once the balance
+/// is zero the same call fails. (`amount = 0` means "withdraw everything" and
+/// stays a no-op on an empty balance.)
+#[test]
+fn test_issue188_withdraw_earnings_fails_on_zero_balance() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token = token::Client::new(&env, &token_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "ISSUE-188", 1_000_000_000,
+    );
+    client.enroll(
+        &funded_student(&env, &token_id),
+        &String::from_str(&env, "ISSUE-188"),
+    );
+
+    let earned = client.get_instructor_earnings(&instructor, &token_id);
+    assert!(earned > 0);
+    client.withdraw_earnings(&instructor, &token_id, &earned);
+    assert_eq!(token.balance(&instructor), earned);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+
+    assert_documented_panic("insufficient earnings balance", "INSUFFICIENT_EARNINGS", || {
+        client.withdraw_earnings(&instructor, &token_id, &1)
+    });
+    assert_eq!(token.balance(&instructor), earned);
+    assert_eq!(client.get_withdrawal_history(&instructor, &token_id).len(), 1);
+}
+
+/// #189 — only the surplus over instructor earnings can be swept, and the
+/// amount owed follows enrollments, refunds and withdrawals.
+#[test]
+fn test_issue189_withdraw_tokens_only_recovers_surplus() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token = token::Client::new(&env, &token_id);
+    let instructor_2 = Address::generate(&env);
+    let destination = Address::generate(&env);
+    let surplus: i128 = 500_000_000;
+    let code = "AMOUNT_NOT_RECOVERABLE";
+    let error = "withdraw_tokens: amount exceeds recoverable balance";
+
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "ISSUE-189A", 1_000_000_000,
+    );
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor_2, "ISSUE-189B", 2_000_000_000,
+    );
+    let cid_a = String::from_str(&env, "ISSUE-189A");
+    let student = funded_student(&env, &token_id);
+    client.enroll(&student, &cid_a);
+    client.enroll(&student, &String::from_str(&env, "ISSUE-189B"));
+    let owed_2 = client.get_instructor_earnings(&instructor_2, &token_id);
+
+    // Everything held is owed, so nothing can be swept.
+    assert_documented_panic(error, code, || {
+        client.withdraw_tokens(&admin, &sec_admin, &token_id, &1, &destination)
+    });
+
+    // Tokens sent by mistake are recoverable, to the last stroop and no more.
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &surplus);
+    assert_documented_panic(error, code, || {
+        client.withdraw_tokens(&admin, &sec_admin, &token_id, &(surplus + 1), &destination)
+    });
+    assert_eq!(token.balance(&destination), 0);
+    client.withdraw_tokens(&admin, &sec_admin, &token_id, &surplus, &destination);
+    assert_eq!(token.balance(&destination), surplus);
+
+    // A refund and a withdrawal reduce what is owed without freeing any of it.
+    client.request_refund(&student, &cid_a);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &cid_a, &true);
+    client.withdraw_earnings(&instructor_2, &token_id, &(owed_2 / 2));
+    assert_documented_panic(error, code, || {
+        client.withdraw_tokens(&admin, &sec_admin, &token_id, &1, &destination)
+    });
+    client.withdraw_earnings(&instructor_2, &token_id, &0);
+    assert_eq!(token.balance(&instructor_2), owed_2);
+    assert_eq!(token.balance(&contract_id), 0);
 }

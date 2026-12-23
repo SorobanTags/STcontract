@@ -26,6 +26,9 @@ Convention:
 
 ### Added
 
+- `withdraw_tokens` only recovers tokens not owed to instructors (#189).
+- Refund window, exact refund amount and zero-balance withdrawal tests (#186,
+  #187, #188).
 - CHANGELOG tracking contract version history and upgrade hashes.
 - Refund regression tests (#67): completed enrollments follow the documented
   refund policy — completion cannot bypass refund eligibility rules via

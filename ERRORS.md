@@ -36,7 +36,10 @@ and update the backend mapping in the same PR.
 | Certificate already issued | A certificate has already been issued for this enrollment. | `409` `CERTIFICATE_EXISTS` |
 | Certificate not found | The requested certificate does not exist. | `404` `CERTIFICATE_NOT_FOUND` |
 | Certificate revoked | This certificate has been revoked and is no longer valid. | `410` `CERTIFICATE_REVOKED` |
-| Insufficient instructor earnings for refund | The refund cannot be processed because instructor funds are unavailable. | `409` `REFUND_UNAVAILABLE` |
+| `insufficient instructor earnings for refund` | The refund cannot be processed because instructor funds are unavailable. | `409` `REFUND_UNAVAILABLE` |
+| `refund window has expired` | The refund period for this enrollment has ended. | `409` `REFUND_WINDOW_EXPIRED` |
+| `insufficient earnings balance` | You have no earnings, or not enough, to withdraw this amount. | `409` `INSUFFICIENT_EARNINGS` |
+| `withdraw_tokens: amount exceeds recoverable balance` | The amount includes funds owed to instructors and cannot be recovered. | `409` `AMOUNT_NOT_RECOVERABLE` |
 | Arbitration already resolved / not open | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Upgrade timelock not elapsed | The contract upgrade is still within its review window. | `409` `UPGRADE_TIMELOCK_ACTIVE` |
 | Treasury update still pending | The new treasury address is not yet active. | `409` `TREASURY_UPDATE_PENDING` |
