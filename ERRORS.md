@@ -33,9 +33,12 @@ and update the backend mapping in the same PR.
 | Insufficient balance / transfer failure during enrollment | Payment could not be completed; no enrollment was created. | `402` `PAYMENT_FAILED` |
 | Enrollment already exists | You are already enrolled in this course. | `409` `ALREADY_ENROLLED` |
 | Enrollment not found | No enrollment record exists for this student and course. | `404` `ENROLLMENT_NOT_FOUND` |
+| `student has not completed this course` | A certificate can only be issued once the course has been completed. | `409` `COURSE_NOT_COMPLETED` |
 | Certificate already issued | A certificate has already been issued for this enrollment. | `409` `CERTIFICATE_EXISTS` |
 | Certificate not found | The requested certificate does not exist. | `404` `CERTIFICATE_NOT_FOUND` |
 | Certificate revoked | This certificate has been revoked and is no longer valid. | `410` `CERTIFICATE_REVOKED` |
+| `certificate is already revoked` | This certificate has already been revoked; the original revocation details are kept. | `409` `CERTIFICATE_ALREADY_REVOKED` |
+| `revocation challenge period has expired` | The window for challenging this revocation has closed; the revocation is final. | `409` `CHALLENGE_PERIOD_EXPIRED` |
 | Insufficient instructor earnings for refund | The refund cannot be processed because instructor funds are unavailable. | `409` `REFUND_UNAVAILABLE` |
 | Arbitration already resolved / not open | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Upgrade timelock not elapsed | The contract upgrade is still within its review window. | `409` `UPGRADE_TIMELOCK_ACTIVE` |

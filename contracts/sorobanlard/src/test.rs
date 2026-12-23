@@ -16385,3 +16385,346 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+// ============================================================
+// ISSUES #190-#193: COMPLETION, ISSUANCE, REVOCATION, CHALLENGE
+// ============================================================
+
+/// Assert that ERRORS.md maps `condition` to the backend error `code`.
+///
+/// The failure message deliberately omits `condition` so it can never satisfy
+/// a `should_panic(expected = ...)` on the calling test.
+fn assert_error_documented(condition: &str, code: &str) {
+    let condition = condition.to_lowercase();
+    let code = format!("`{code}`");
+    let documented = include_str!("../../../ERRORS.md")
+        .lines()
+        .any(|row| row.to_lowercase().contains(&condition) && row.contains(&code));
+    assert!(documented, "ERRORS.md has no matching row for {code}");
+}
+
+/// Issue a certificate for `student` with fixed title and no optional fields.
+fn issue_basic_certificate(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    admin: &Address,
+    student: &Address,
+    course_id: &str,
+    cert_id: &String,
+) {
+    client.issue_certificate(
+        admin,
+        student,
+        &String::from_str(env, course_id),
+        cert_id,
+        &String::from_str(env, "Course"),
+        &get_enrollment_ref(env, client, student, course_id),
+        &None,
+        &None,
+    );
+}
+
+/// Revocation state of a certificate, in a comparable form.
+fn revocation_fields(
+    cert: &Certificate,
+) -> (
+    bool,
+    Option<Address>,
+    Option<u32>,
+    Option<String>,
+    Option<u32>,
+) {
+    (
+        cert.revoked,
+        cert.revoked_by.clone(),
+        cert.revocation_ledger,
+        cert.revocation_reason.clone(),
+        cert.revocation_deadline,
+    )
+}
+
+/// Generate a student holding enough of the course token to enroll.
+fn new_funded_student(env: &Env, token_id: &Address) -> Address {
+    let student = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&student, &100_000_000_000);
+    student
+}
+
+/// Register a course, then enroll a funded student. Returns the student.
+fn enroll_new_student(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+    course_id: &str,
+) -> Address {
+    register_and_approve_course(
+        env,
+        client,
+        token_id,
+        admin,
+        instructor,
+        course_id,
+        500_000_000,
+    );
+    let student = new_funded_student(env, token_id);
+    client.enroll(&student, &String::from_str(env, course_id));
+    student
+}
+
+#[test]
+fn test_issue_190_mark_completed_only_affects_enrolled_student() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-190");
+    let course_id = String::from_str(&env, "C-190");
+    let outsider = new_funded_student(&env, &token_id);
+
+    // Rejected with or without evidence, and nothing is written.
+    let evidence = Some(String::from_str(&env, "proof"));
+    assert!(client
+        .try_mark_completed(&admin, &outsider, &course_id, &None)
+        .is_err());
+    assert!(client
+        .try_mark_completed(&admin, &outsider, &course_id, &evidence)
+        .is_err());
+    assert!(!client.is_enrolled(&outsider, &course_id));
+    assert_eq!(client.get_course(&course_id).unwrap().active_enrollments, 1);
+    assert_eq!(client.get_total_active_enrollments(), 1);
+
+    // The enrolled student can be completed.
+    client.mark_completed(&admin, &student, &course_id, &evidence);
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(enrollment.completed);
+    assert_eq!(enrollment.evidence_hash, evidence);
+    assert_eq!(client.get_course(&course_id).unwrap().active_enrollments, 0);
+    assert_eq!(client.get_total_active_enrollments(), 0);
+}
+
+#[test]
+#[should_panic(expected = "enrollment not found")]
+fn test_issue_190_mark_completed_not_enrolled_error() {
+    assert_error_documented("enrollment not found", "ENROLLMENT_NOT_FOUND");
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-190-ERR");
+
+    let outsider = new_funded_student(&env, &token_id);
+    client.mark_completed(
+        &admin,
+        &outsider,
+        &String::from_str(&env, "C-190-ERR"),
+        &None,
+    );
+}
+
+#[test]
+fn test_issue_191_issue_certificate_requires_completion() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-191");
+    let course_id = String::from_str(&env, "C-191");
+    let cert_id = String::from_str(&env, "CERT-191");
+
+    // Before completion: rejected, and nothing is written.
+    assert!(client
+        .try_issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &cert_id,
+            &String::from_str(&env, "Course"),
+            &get_enrollment_ref(&env, &client, &student, "C-191"),
+            &None,
+            &None,
+        )
+        .is_err());
+    assert!(!client.verify_certificate(&cert_id));
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_issued,
+        0
+    );
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(!enrollment.certificate_issued);
+    assert_eq!(enrollment.certificate_id, None);
+
+    // After completion: the same certificate ID can be issued.
+    client.mark_completed(&admin, &student, &course_id, &None);
+    issue_basic_certificate(&env, &client, &admin, &student, "C-191", &cert_id);
+    assert!(client.verify_certificate(&cert_id));
+    assert_eq!(client.get_certificate(&admin, &cert_id).student, student);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_issued,
+        1
+    );
+}
+
+#[test]
+#[should_panic(expected = "student has not completed this course")]
+fn test_issue_191_issue_certificate_before_completion_error() {
+    assert_error_documented(
+        "student has not completed this course",
+        "COURSE_NOT_COMPLETED",
+    );
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-191-ERR");
+    let cert_id = String::from_str(&env, "CERT-191-ERR");
+    issue_basic_certificate(&env, &client, &admin, &student, "C-191-ERR", &cert_id);
+}
+
+#[test]
+fn test_issue_192_revoke_certificate_stores_metadata_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-192");
+    let course_id = String::from_str(&env, "C-192");
+    let cert_id = String::from_str(&env, "CERT-192");
+    client.mark_completed(&admin, &student, &course_id, &None);
+    issue_basic_certificate(&env, &client, &admin, &student, "C-192", &cert_id);
+
+    let reason = String::from_str(&env, "ACADEMIC_DISHONESTY");
+    let revoked_at = env.ledger().sequence();
+    let deadline = revoked_at + client.get_revocation_challenge_period();
+    client.revoke_certificate(&admin, &cert_id, &reason);
+
+    // Read events before any further client call.
+    let revoked_topic = Symbol::new(&env, "certificate_revoked");
+    let mut revoke_events = 0u32;
+    for (contract, topics, data) in env.events().all().iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if name != revoked_topic {
+            continue;
+        }
+        revoke_events += 1;
+        let topic_cert: String = topics.get(1).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(topic_cert, cert_id);
+        let payload: (Address, String, Address, String, String, u32, u32) =
+            data.try_into_val(&env).unwrap();
+        assert_eq!(
+            payload,
+            (
+                admin.clone(),
+                cert_id.clone(),
+                student.clone(),
+                course_id.clone(),
+                reason.clone(),
+                revoked_at,
+                deadline,
+            )
+        );
+    }
+    assert_eq!(revoke_events, 1);
+
+    let cert = client.get_certificate(&admin, &cert_id);
+    assert!(cert.revoked);
+    assert_eq!(cert.revoked_by, Some(admin.clone()));
+    assert_eq!(cert.revocation_ledger, Some(revoked_at));
+    assert_eq!(cert.revocation_reason, Some(reason));
+    assert_eq!(cert.revocation_deadline, Some(deadline));
+    // The revocation is still pending, so the certificate remains valid.
+    assert!(client.verify_certificate(&cert_id));
+
+    // A second revocation is rejected and keeps the original metadata.
+    env.ledger().with_mut(|l| l.sequence_number += 1);
+    assert!(client
+        .try_revoke_certificate(&admin, &cert_id, &String::from_str(&env, "OTHER"))
+        .is_err());
+    assert_eq!(
+        revocation_fields(&client.get_certificate(&admin, &cert_id)),
+        revocation_fields(&cert)
+    );
+}
+
+#[test]
+#[should_panic(expected = "certificate is already revoked")]
+fn test_issue_192_revoke_certificate_twice_error() {
+    assert_error_documented(
+        "certificate is already revoked",
+        "CERTIFICATE_ALREADY_REVOKED",
+    );
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-192-ERR");
+    let cert_id = String::from_str(&env, "CERT-192-ERR");
+    client.mark_completed(
+        &admin,
+        &student,
+        &String::from_str(&env, "C-192-ERR"),
+        &None,
+    );
+    issue_basic_certificate(&env, &client, &admin, &student, "C-192-ERR", &cert_id);
+
+    let reason = String::from_str(&env, "ISSUED_IN_ERROR");
+    client.revoke_certificate(&admin, &cert_id, &reason);
+    client.revoke_certificate(&admin, &cert_id, &reason);
+}
+
+#[test]
+fn test_issue_193_challenge_accepted_until_period_ends() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-193");
+    let cert_id = String::from_str(&env, "CERT-193");
+    let reason = String::from_str(&env, "ISSUED_IN_ERROR");
+    client.set_revocation_challenge_period(&admin, &100u32);
+    client.mark_completed(&admin, &student, &String::from_str(&env, "C-193"), &None);
+    issue_basic_certificate(&env, &client, &admin, &student, "C-193", &cert_id);
+
+    // Last ledger inside the period: the challenge restores the certificate.
+    client.revoke_certificate(&admin, &cert_id, &reason);
+    env.ledger().with_mut(|l| l.sequence_number += 99);
+    client.challenge_revocation(&student, &cert_id);
+    let cert = client.get_certificate(&admin, &cert_id);
+    assert!(!cert.revoked);
+    assert_eq!(cert.revocation_reason, None);
+    assert_eq!(cert.revocation_deadline, None);
+    assert!(client.verify_certificate(&cert_id));
+
+    // At the deadline and beyond: rejected, and the revocation stands.
+    client.revoke_certificate(&admin, &cert_id, &reason);
+    let revoked = client.get_certificate(&admin, &cert_id);
+    env.ledger().with_mut(|l| l.sequence_number += 100);
+    for _ in 0..2 {
+        assert!(client.try_challenge_revocation(&student, &cert_id).is_err());
+        assert_eq!(
+            revocation_fields(&client.get_certificate(&admin, &cert_id)),
+            revocation_fields(&revoked)
+        );
+        assert!(!client.verify_certificate(&cert_id));
+        env.ledger().with_mut(|l| l.sequence_number += 1);
+    }
+}
+
+#[test]
+#[should_panic(expected = "revocation challenge period has expired")]
+fn test_issue_193_challenge_after_period_error() {
+    assert_error_documented(
+        "revocation challenge period has expired",
+        "CHALLENGE_PERIOD_EXPIRED",
+    );
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = enroll_new_student(&env, &client, &token_id, &admin, &instructor, "C-193-ERR");
+    let cert_id = String::from_str(&env, "CERT-193-ERR");
+    client.set_revocation_challenge_period(&admin, &100u32);
+    client.mark_completed(
+        &admin,
+        &student,
+        &String::from_str(&env, "C-193-ERR"),
+        &None,
+    );
+    issue_basic_certificate(&env, &client, &admin, &student, "C-193-ERR", &cert_id);
+    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "ISSUED_IN_ERROR"));
+
+    env.ledger().with_mut(|l| l.sequence_number += 101);
+    client.challenge_revocation(&student, &cert_id);
+}
