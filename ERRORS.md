@@ -40,6 +40,7 @@ and update the backend mapping in the same PR.
 | Arbitration already resolved / not open | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Upgrade timelock not elapsed | The contract upgrade is still within its review window. | `409` `UPGRADE_TIMELOCK_ACTIVE` |
 | Treasury update still pending | The new treasury address is not yet active. | `409` `TREASURY_UPDATE_PENDING` |
+| `fee percentage cannot exceed 100` | The requested default fee exceeds the documented maximum (100 basis points). | `400` `INVALID_FEE` |
 | Any other unexpected panic | Something went wrong processing your request. | `500` `CONTRACT_ERROR` |
 
 ## Approved-token validation
