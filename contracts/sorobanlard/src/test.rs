@@ -16385,3 +16385,81 @@ fn test_capacity_released_after_refund() {
     let s4 = funded_student(&env, &token_id);
     assert!(client.try_enroll(&s4, &cid).is_err());
 }
+
+#[test]
+fn regression_archived_edits() {
+    let (env, id, token, admin, second, _, instructor) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    let key = String::from_str(&env, "ARCHIVED-EDIT");
+    register_and_approve_course(
+        &env,
+        &c,
+        &token,
+        &admin,
+        &instructor,
+        "ARCHIVED-EDIT",
+        100_000_000,
+    );
+    c.update_course(&admin, &key, &Some(200_000_000), &None);
+    c.pause_course(&admin, &key);
+    c.archive_course(&admin, &second, &key, &None);
+    assert!(c
+        .try_update_course(&admin, &key, &Some(300_000_000), &None)
+        .is_err());
+    assert_eq!(c.get_course(&key).unwrap().price, 200_000_000);
+}
+
+#[test]
+fn regression_repeatable_risk() {
+    let (env, id, token, admin, _, _, _) = setup();
+    let c = SorobanLardContractClient::new(&env, &id);
+    let student = Address::generate(&env);
+    c.set_risk_config_enabled(&admin, &true);
+    c.set_risk_fee_config(&admin, &500, &500_000_000, &700, &900);
+    let score = || c.calculate_risk_score(&student, &token, &500_000_001);
+    let before = score();
+    assert!(before.score > 0);
+    assert!(c.try_set_risk_config_enabled(&student, &false).is_err());
+    assert_eq!(before, score());
+    assert_eq!(before, score());
+}
+
+#[test]
+fn regression_enrollment_costs() {
+    for (batch, size, cpu, memory) in [
+        (false, 1, 1_104_572u64, 199_950u64),
+        (true, 1, 1_029_209, 175_802),
+        (true, 5, 5_163_642, 914_420),
+    ] {
+        let (env, id, token_id, admin, _, _, instructor) = setup();
+        let c = SorobanLardContractClient::new(&env, &id);
+        let student = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+        let mut ids = soroban_sdk::Vec::new(&env);
+        for i in 0..size {
+            let name = format!("COST-COURSE-{i}");
+            register_and_approve_course(
+                &env,
+                &c,
+                &token_id,
+                &admin,
+                &instructor,
+                &name,
+                100_000_000,
+            );
+            ids.push_back(String::from_str(&env, &name));
+        }
+        let first = ids.get(0).unwrap();
+        env.cost_estimate().budget().reset_unlimited();
+        if batch {
+            c.batch_enroll(&student, &ids);
+        } else {
+            c.enroll(&student, &first);
+        }
+        let b = env.cost_estimate().budget();
+        let used = (b.cpu_instruction_cost(), b.memory_bytes_cost());
+        std::println!("batch={batch} size={size} cpu={} memory={}", used.0, used.1);
+        // Allow 5% above the checked-in CPU and byte baselines on CI.
+        assert!(used.0 <= cpu * 105 / 100 && used.1 <= memory * 105 / 100);
+    }
+}
