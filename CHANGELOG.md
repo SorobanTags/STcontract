@@ -26,6 +26,11 @@ Convention:
 
 ### Added
 
+- Config changes no longer apply retroactively (#182, #184): courses keep the
+  review delay in force at registration and enrollments keep the refund window
+  in force at enrollment. Records created before this change use the live value.
+- `set_revocation_challenge_period` rejects `0` and values above 518,400
+  ledgers (#185).
 - CHANGELOG tracking contract version history and upgrade hashes.
 - Refund regression tests (#67): completed enrollments follow the documented
   refund policy — completion cannot bypass refund eligibility rules via

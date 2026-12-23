@@ -30,6 +30,7 @@ most state-changing methods perform and are not listed below.
 | `DataKey::RefundRequest` | Yes — request/process refund | No | **Yes** |
 | `DataKey::CourseWaitlist` | Yes — join/leave/promote | No | **Yes** |
 | Arbitration case lists (`CourseArbitrationCases`, `StudentArbitrationCases`, `ArbitrationCaseKey`) | Yes — append, escalate, resolve, timeout | No | **Yes** |
+| `CourseReviewDelay`, `EnrollmentRefundWindow` | Yes — register / enroll / re-enroll | No | **Yes** |
 | Other persistent `DataKey2` records | Written with the network default TTL unless the writer extends them | No | **Yes** |
 
 "Can expire" means the entry is archived by the network when its TTL runs out;
