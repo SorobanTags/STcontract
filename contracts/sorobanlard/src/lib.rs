@@ -1191,6 +1191,15 @@ impl SorobanLardContract {
     ) -> String {
         instructor.require_auth();
 
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::PlatformPaused)
+            .unwrap_or(false)
+        {
+            panic!("platform is paused");
+        }
+
         // Validate that the token address is a contract (not an EOA)
         let token_client = token::Client::new(&env, &token);
         let token_decimals = token_client.decimals();
@@ -3593,6 +3602,15 @@ impl SorobanLardContract {
     /// Pass `amount = 0` to withdraw the full available balance.
     pub fn withdraw_earnings(env: Env, instructor: Address, token: Address, amount: i128) {
         instructor.require_auth();
+
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::PlatformPaused)
+            .unwrap_or(false)
+        {
+            panic!("platform is paused");
+        }
 
         if amount < 0 {
             panic!("withdrawal amount cannot be negative");
