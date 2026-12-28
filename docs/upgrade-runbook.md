@@ -15,12 +15,20 @@ This runbook covers the two-step, time-locked upgrade flow implemented in
 | `upgrade_contract(admin1, admin2)` | both admins | Swaps the contract Wasm once the timelock has elapsed |
 | `get_pending_upgrade()` | none (read) | Returns `new_wasm_hash`, `proposed_at_ledger`, `effective_ledger` |
 | `get_upgrade_timelock()` | none (read) | Returns the configured window in ledgers (default `17_280`, about 1 day at 5 s/ledger) |
+| `get_contract_version()` | none (read) | Returns the `CONTRACT_VERSION` constant compiled into the running Wasm |
+
+`set_upgrade_timelock` rejects any window shorter than
+`MIN_UPGRADE_TIMELOCK_LEDGERS` (see `contracts/sorobanlard/src/lib.rs` for the
+current value). The default window is `17_280` ledgers, about 1 day at 5 s per
+ledger. A timelock change only affects proposals made after it, never a
+pending one.
 
 Storage is preserved across an upgrade. **The contract has no migration
-function.** If a `#[contracttype]` struct or a `DataKey` variant changes shape,
-existing stored values may fail to decode after the upgrade. The rehearsal
-below is the only check for that, so it has to run against state that looks
-like mainnet, not an empty contract.
+function** (there is no `migrate` entry point in `lib.rs`). If a
+`#[contracttype]` struct or a `DataKey` variant changes shape, existing stored
+values may fail to decode after the upgrade. The rehearsal below is the only
+check for that, so it has to run against state that looks like mainnet, not an
+empty contract.
 
 ## Prerequisites
 
@@ -128,11 +136,13 @@ upgrade is a real upgrade and not a fresh deploy.
    request, and an open arbitration case if the feature is in use on mainnet.
 
 4. Shorten the timelock for the rehearsal only, so you do not wait a full day.
-   Never do this on mainnet:
+   Never do this on mainnet. The value must be at least
+   `MIN_UPGRADE_TIMELOCK_LEDGERS` as defined in `lib.rs`; a smaller value is
+   rejected by `set_upgrade_timelock`:
 
    ```bash
    stellar contract invoke --id "$CONTRACT_ID" --source-account "$SRC" --network "$NET" \
-     -- set_upgrade_timelock --admin1 <ADMIN1> --admin2 <ADMIN2> --ledgers 20
+     -- set_upgrade_timelock --admin1 <ADMIN1> --admin2 <ADMIN2> --ledgers <MIN_UPGRADE_TIMELOCK_LEDGERS>
    ```
 
 5. Snapshot the state you will compare after the upgrade: `get_course`,
@@ -148,8 +158,9 @@ stellar contract invoke --id "$CONTRACT_ID" --source-account "$SRC" --network "$
   --new_wasm_hash "$NEW_WASM_HASH"
 ```
 
-Both admins must sign. `propose_upgrade` emits `upgrade_proposed`. Read back
-the pending state and check it matches the hash you intend to deploy:
+Both admins must sign. `propose_upgrade` emits the upgrade-proposed event
+(check the event name in `lib.rs`). Read back the pending state and check it
+matches the hash you intend to deploy:
 
 ```bash
 stellar contract invoke --id "$CONTRACT_ID" --network "$NET" -- get_pending_upgrade
@@ -163,8 +174,8 @@ propose twice by accident, and record the final `effective_ledger`.
 ## Step 6: Wait for the timelock
 
 `upgrade_contract` panics with `upgrade time-lock has not elapsed` until the
-current ledger reaches `effective_ledger`. Check the latest ledger through
-Soroban RPC:
+current ledger reaches `effective_ledger`. It also panics if there is no
+pending proposal. Check the latest ledger through Soroban RPC:
 
 ```bash
 curl -s -X POST "$RPC_URL" -H 'Content-Type: application/json' \
@@ -185,7 +196,9 @@ Then verify:
 1. The running Wasm hash matches the candidate (repeat Step 3). It must equal
    `NEW_WASM_HASH`.
 2. `get_pending_upgrade` returns nothing.
-3. The state snapshot from Step 4.5 still reads back the same values. Decoding
+3. `get_contract_version` returns the `CONTRACT_VERSION` compiled into the
+   candidate Wasm.
+4. The state snapshot from Step 4.5 still reads back the same values. Decoding
    errors here are the main storage-compatibility failure this rehearsal exists
    to catch.
 
@@ -223,20 +236,25 @@ Only after Steps 1 to 8 pass:
 
 ## Rollback
 
-There is no on-chain rollback. To undo an upgrade, run a second proposal and
-upgrade with the previous Wasm hash. Re-install the previous `.optimized.wasm`
-first if its entry is no longer on-chain. Keep that file and its hash until the
-new version has been stable on mainnet for a full timelock window.
+There is no on-chain rollback and no `migrate` function. To undo an upgrade,
+run a second proposal and upgrade with the previous Wasm hash. Re-install the
+previous `.optimized.wasm` first if its entry is no longer on-chain. Keep that
+file and its hash until the new version has been stable on mainnet for a full
+timelock window.
 
 To stop a proposal before it executes, run `cancel_upgrade` with both admins.
+Cancelling clears the pending proposal, so a later `upgrade_contract` panics
+until a new proposal is made.
 
 ## Checklist
 
 - [ ] Candidate built once; the same file used on testnet and mainnet
 - [ ] Hash recorded with `stellar contract install` and matched with `shasum -a 256`
 - [ ] Rehearsal contract runs the current mainnet Wasm hash
+- [ ] Rehearsal timelock set to at least `MIN_UPGRADE_TIMELOCK_LEDGERS`
 - [ ] State snapshot taken before the upgrade and compared after
 - [ ] Testnet proposal, timelock, and upgrade completed without error
+- [ ] `get_contract_version` matches the candidate's `CONTRACT_VERSION`
 - [ ] Smoke tests passed; transaction hashes recorded
 - [ ] Mainnet hash matches the rehearsed hash
 - [ ] Mainnet timelock set to the agreed value before proposing
