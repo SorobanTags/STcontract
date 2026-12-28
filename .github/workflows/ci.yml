@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Weekly (Mondays 06:00 UTC): build and test against the latest soroban-sdk release.
+    - cron: '0 6 * * 1'
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,6 +19,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - name: Run unit tests (excluding property-based suite)
         run: cargo test --workspace -- --skip proptests
         env:
@@ -43,6 +47,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
       # Same command the pre-commit hook runs (see .pre-commit-config.yaml).
       - run: cargo fmt --all -- --check
 
@@ -152,6 +157,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov
       - name: Generate coverage
@@ -170,6 +176,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install wasm32v1-none target
         run: rustup target add wasm32v1-none
       - name: Install Stellar CLI
@@ -192,6 +199,23 @@ jobs:
             exit 1
           fi
 
+  testnet-setup:
+    name: Testnet setup command
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify setup-testnet command composition
+        run: |
+          output="$(make -C contracts/sorobanlard -n setup-testnet \
+            STELLAR_ACCOUNT=test-account \
+            ADMIN_ADDRESS=GADMIN \
+            SECONDARY_ADMIN_ADDRESS=GSECONDARY \
+            TREASURY_ADDRESS=GTREASURY)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -q 'stellar contract deploy'
+          printf '%s\n' "$output" | grep -q 'stellar contract invoke'
+          printf '%s\n' "$output" | grep -q -- '-- init'
+
   audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
@@ -200,6 +224,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       # Reads Cargo.lock and .cargo/audit.toml. Policy for advisories with no fix
@@ -215,6 +240,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - uses: Swatinem/rust-cache@v2
       - name: Check README references match lib.rs signatures
         run: python3 scripts/check_readme_api.py
 
@@ -243,3 +269,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build fuzz crate (compile check only)
         run: cargo build --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu
+
+  state-dump:
+    name: State Dump Script Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise scripts/dump_state.sh
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/dump_state.sh ]; then
+            echo "ERROR: scripts/dump_state.sh not found"
+            exit 1
+          fi
+          bash -n scripts/dump_state.sh
+          bash scripts/dump_state.sh --help > /dev/null
+          bash scripts/dump_state.sh
+
+  latest-sdk:
+    name: Latest soroban-sdk (weekly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Update soroban-sdk to the latest release
+        run: |
+          set -euo pipefail
+          cargo update -p soroban-sdk
+          cargo tree -p soroban-sdk --depth 0
+      - name: Build against latest soroban-sdk
+        run: cargo build --workspace --all-targets
+      - name: Run unit tests against latest soroban-sdk
+        run: cargo test --workspace -- --skip proptests
+        env:
+          RUST_BACKTRACE: 1
