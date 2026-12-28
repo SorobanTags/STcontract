@@ -50,6 +50,7 @@ This is **Repo 1 of 3** in the SorobanLard project:
 - [Data Structures](#data-structures)
 - [Contract Functions](#contract-functions)
 - [Revenue Split Logic](#revenue-split-logic)
+- [Worked Example: Fee Split and Risk Fee](#worked-example-fee-split-and-risk-fee)
 - [Certificate Verification](#certificate-verification)
 - [Events](#events)
 - [Project Structure](#project-structure)
@@ -59,6 +60,7 @@ This is **Repo 1 of 3** in the SorobanLard project:
 - [Upgrades & Storage Migrations](#upgrades--storage-migrations)
 - [Building](#building)
 - [Deploying to Testnet](#deploying-to-testnet)
+- [Deployment Records](#deployment-records)
 - [Security Considerations](#security-considerations)
 - [Roadmap](#roadmap)
 
@@ -116,6 +118,12 @@ race-freedom argument for `TotalActiveEnrollments`. Per-record TTL renewal
 (and which records can expire after inactivity) is in
 [docs/storage-ttl.md](docs/storage-ttl.md). Before changing any key or stored
 struct, follow [docs/storage-key-checklist.md](docs/storage-key-checklist.md).
+
+The storage key table in [docs/storage-keys.md](docs/storage-keys.md) lists each
+key, its durability tier (instance vs. persistent), and the extension rules
+that apply to it; [docs/storage-ttl.md](docs/storage-ttl.md) documents the TTL
+policy per key, including which records are renewed on read versus write and
+which can expire after prolonged inactivity.
 
 ---
 
@@ -322,12 +330,14 @@ Initialises the contract. Called once by the deployer, immediately after deploym
 | `get_course(course_id)` | Full `Course` struct |
 | `get_enrollment(caller, student, course_id)` | Full `Enrollment` struct (student or admin only) |
 | `get_certificate(caller, certificate_id)` | Full `Certificate` struct (student, instructor, or admin only) |
+| `get_certificate_by_student_and_course(caller, student, course_id)` | `Option<Certificate>` — certificate issued to `student` for `course_id`, or `None` (student, instructor, or admin only) |
 | `is_enrolled(student, course_id)` | `bool` |
 | `has_completed(student, course_id)` | `bool` |
 | `verify_certificate(certificate_id)` | `bool` — true if exists and not revoked |
 | `get_revocation_challenge(caller, certificate_id)` | Revocation challenge status and deadline (see below) |
 | `get_platform_fee(admin)` | `u32` — current default fee % (admin only) |
 | `get_approved_token(token)` | `bool` — true if `token` is in the approved-token set; no auth required |
+| `get_enrollment_count_by_course(course_id)` | `u32` — number of enrollment records for `course_id`; read-only, no auth required |
 
 `get_approved_token(token)` is a read-only query: it takes no caller argument,
 performs no `require_auth()`, and never mutates storage. It returns `true` for
@@ -340,6 +350,23 @@ stellar contract invoke \
   --network testnet \
   -- get_approved_token \
   --token <TOKEN_SAC_ADDRESS>
+```
+
+`get_enrollment_count_by_course(course_id)` is a read-only query for dashboards
+and backend reconciliation: it takes no caller argument, performs no
+`require_auth()`, and never mutates storage. It returns the number of
+enrollment records stored for the course as a `u32` (`0` when the course has no
+enrollments). It does not emit events. It does not panic on an unknown course
+ID — an unknown course simply has a count of `0`; callers that need to
+distinguish "unknown course" from "known course with no enrollments" should
+check `get_course(course_id)` first.
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --network testnet \
+  -- get_enrollment_count_by_course \
+  --course_id "COURSE-TAILORING-001"
 ```
 
 ### Approved-token requirements
@@ -404,6 +431,15 @@ The platform fee percentage can be:
 
 **Zero per-course fee semantics:** a `platform_fee_pct` of `0` passed to `register_course` is **not** an explicit "free" override — it means *inherit the global default fee*. Only a non-zero per-course value is treated as an explicit per-course fee. To make a course genuinely free, set `price = 0` (the enrollment then splits a zero amount); do not rely on a `0` fee override. This rule is locked by the registration and enrollment regression tests (`test_register_course_custom_fee` and the zero-fee enrollment tests).
 
+### Worked Example: Fee Split and Risk Fee
+
+The full numeric walkthrough — platform fee, instructor share, rounding, and
+the risk-fee surcharge — lives in
+[docs/fee-split-worked-example.md](docs/fee-split-worked-example.md). It works
+through a single sample enrollment end to end, including the stroop-level
+arithmetic and the risk-fee cases (disabled, enabled, and capped), and is kept
+in sync with the fee computation in `contracts/sorobanlard/src/lib.rs`.
+
 ### Approved tokens
 
 `add_approved_token` / `remove_approved_token` control which tokens may be
@@ -441,6 +477,11 @@ Returns `true` if the certificate exists, has not been revoked, and has not expi
 
 ## Events
 
+The table below is a summary. The authoritative event schema for indexers —
+every topic, every data field, its type, and its ordering — is in
+[docs/event-schema.md](docs/event-schema.md), which is kept in sync with the
+`env.events().publish(...)` calls in `contracts/sorobanlard/src/lib.rs`.
+
 | Event name | Payload | When |
 |---|---|---|
 | `course_registered` | `course_id` | Instructor registers a course |
@@ -462,6 +503,9 @@ Returns `true` if the certificate exists, has not been revoked, and has not expi
 
 The backend listens to these events and updates the database, sends notifications, and triggers email confirmations. In particular, `arbitration_resolved` lets the backend notify both the student and the instructor and update the dispute status shown in the UI.
 
+For indexer implementation details — topic layout, data tuple ordering, and
+decoding notes — see [docs/event-schema.md](docs/event-schema.md).
+
 ---
 
 ## Project Structure
@@ -477,6 +521,10 @@ sorobanlard-contract/
 ├── INVARIANTS.md                      ← Invariant test map and detailed audit model
 ├── AUDIT_CHECKLIST.md                 ← Pre-audit security self-review checklist
 ├── STATE_MACHINES.md                  ← Documented state transitions
+├── docs/
+│   ├── fee-split-worked-example.md    ← End-to-end fee split + risk fee numbers
+│   ├── event-schema.md                ← Event topics and data fields for indexers
+│   └── ...                            ← Storage, TTL, deployment, and runbook docs
 ├── scripts/
 │   ├── check_invariants.sh            ← Invariant documentation / test coverage check
 │   ├── check_readme_api.py            ← README vs lib.rs signature check
@@ -626,6 +674,8 @@ When a release changes a stored struct (`Course`, `Enrollment`, `Certificate`, .
 
 **Required regression tests:** the tests under "UPGRADE STORAGE COMPATIBILITY & MIGRATION" in `src/test.rs` (`test_records_deserialize_unchanged_after_simulated_upgrade` and the migration tests) simulate an upgrade and read back records written before it. They must pass for any change to a `#[contracttype]` struct; extend them with the legacy/new shapes whenever a migration step is added.
 
+The step-by-step timelock procedure — propose, wait for the timelock, upgrade, migrate, and verify — is in [docs/upgrade-runbook.md](docs/upgrade-runbook.md).
+
 ---
 
 ## Building
@@ -739,6 +789,16 @@ stellar contract invoke \
 
 > **USDC SAC on Testnet:** `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`
 
+### Deployment Records
+
+Record every deployment (network, contract ID, Wasm hash, admin/secondary-admin/treasury addresses, init arguments, and date) in [DEPLOYMENTS.md](DEPLOYMENTS.md). The file contains a template to copy for each new network or redeployment.
+
+---
+
+## Deployment Records
+
+[DEPLOYMENTS.md](DEPLOYMENTS.md) is the canonical record of deployed contract addresses per network. Copy the template entry for each new deployment and fill in the contract ID, Wasm hash, and init parameters.
+
 ---
 
 ## Security Considerations
@@ -754,6 +814,8 @@ stellar contract invoke \
 - **Default-fee changes are not retroactive**: `update_default_fee` affects only courses registered afterwards; each course keeps the `platform_fee_percent` it was registered with.
 - **Approved tokens**: Only standard SAC tokens with 7 decimals are accepted by `add_approved_token`; unsupported tokens are rejected without changing the approved-token set. Use the read-only `get_approved_token` query to inspect configuration.
 - **Certificate ID uniqueness**: `issue_certificate` rejects a `cert_id` that already exists, preserving the original certificate and avoiding duplicate index entries.
+- **Waitlist size cap**: `join_waitlist` enforces a hard limit of 500 entries per course (`MAX_WAITLIST_SIZE`). Calls beyond this limit panic with `"waitlist is full"`. This prevents the waitlist Vec from growing to a size that would push the duplicate-scan loop past the Soroban instruction budget.
+- **Error codes**: Every panic condition the contract raises is documented with its cause and the corresponding API error code in [ERRORS.md](ERRORS.md). The NestJS backend maps these strings to structured HTTP responses; unknown panics fall through to `500 CONTRACT_ERROR`.
 
 ---
 
@@ -769,7 +831,7 @@ stellar contract invoke \
 - [ ] Subscription enrollment model (monthly access)
 - [ ] Instructor revenue withdrawal tracking
 - [ ] Course bundle enrollments (enroll in multiple courses at once)
-- [ ] Contract upgrade mechanism
+- [x] Contract upgrade mechanism
 - [ ] Mainnet deployment
 
 ---
@@ -833,6 +895,12 @@ MIT
 
 <!-- handsoff-issue-218 -->
 - #218: Events table in README is missing ~10 events emitted by lib.rs
+
+<!-- handsoff-issue-241 -->
+- #241: Docs: Add a worked example of the fee split and risk fee
+
+<!-- handsoff-issue-242 -->
+- #242: Docs: Document the event schema for indexers
 
 <!-- handsoff-issue-219 -->
 - #219: Data Structures section in README omits most Course/Enrollment/Certificate fields

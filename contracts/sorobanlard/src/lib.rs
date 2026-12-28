@@ -832,6 +832,16 @@ contract_data_key! {
         /// (instructor, token) pair. Written by `withdraw_earnings()` on every
         /// successful payout. Read by `get_withdrawal_history()`.
         WithdrawalHistory(Address, Address),
+        /// Per-course platform fee override in basis points, proposed by an
+        /// instructor and approved by the admin. Absent means the course uses
+        /// the token's default fee (`FeeConfig(token)` / `DefaultFee`).
+        /// Set by `propose_course_fee_override` (instructor) and
+        /// `approve_course_fee_override` (admin). Cleared by
+        /// `clear_course_fee_override` (admin).
+        CourseFeeOverrideBps(String),
+        /// Pending per-course fee override proposed by an instructor but not
+        /// yet approved by the admin. Stores the proposed fee in basis points.
+        PendingCourseFeeOverride(String),
     }
 }
 
@@ -955,6 +965,11 @@ impl SorobanLardContract {
     const MAX_CATEGORIES: u32 = 10;
     /// Maximum length of a category name in characters (#165)
     const MAX_CATEGORY_LEN: u32 = 64;
+    /// Maximum number of students that may queue on a single course waitlist
+    /// at any one time. Caps the unbounded Vec walked in `join_waitlist`
+    /// and `leave_waitlist` so a full waitlist cannot push those calls past
+    /// the Soroban instruction budget. (#236)
+    pub(crate) const MAX_WAITLIST_SIZE: u32 = 500;
     /// Ledgers an arbitration case may remain `Open` before the arbitration
     /// fee can be permissionlessly refunded to the escalating party. This is
     /// the admin-resolution SLA: after this many ledgers of inactivity the
@@ -2944,7 +2959,7 @@ impl SorobanLardContract {
             env,
             &course.token,
             effective_price,
-            Self::course_fee_override_bps(&course),
+            Self::course_fee_override_bps(&env, &course),
             is_new_customer,
             is_btc_eth,
         );
@@ -3172,6 +3187,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(env, &course.token);
     }
 
     /// Like `enroll_internal`, but skips the `validate_enrollment()` guard.
@@ -3211,7 +3228,7 @@ impl SorobanLardContract {
             env,
             &course.token,
             course.price,
-            Self::course_fee_override_bps(&course),
+            Self::course_fee_override_bps(env, &course),
             false,
             false,
         );
@@ -3361,6 +3378,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(env, &course.token);
     }
     ///
     /// Unlike `enroll()`, this is allowed even though a completed
@@ -3460,7 +3479,7 @@ impl SorobanLardContract {
             &env,
             &course.token,
             course.price,
-            Self::course_fee_override_bps(&course),
+            Self::course_fee_override_bps(&env, &course),
             is_new_customer,
             is_btc_eth,
         );
@@ -3587,6 +3606,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(&env, &course.token);
     }
 
     /// Instructor withdraws accumulated earnings for a given token.
@@ -3651,8 +3672,10 @@ impl SorobanLardContract {
 
         env.events().publish(
             (Symbol::new(&env, "earnings_withdrawn"), instructor.clone()),
-            (token, withdraw_amount),
+            (token.clone(), withdraw_amount),
         );
+
+        Self::assert_solvency_invariant(&env, &token);
     }
 
     /// Returns the ordered, append-only list of past withdrawals for an
@@ -4359,6 +4382,117 @@ impl SorobanLardContract {
         env.events().publish(
             (Symbol::new(&env, "platform_unpaused"), admin.clone()),
             admin,
+        );
+    }
+
+    /// Withdraw an instructor's earnings across several approved tokens in a
+    /// single call.
+    ///
+    /// Each entry of `withdrawals` is a `(token, amount)` pair. The instructor
+    /// must sign the invocation; the tokens are transferred from the contract
+    /// to `instructor` and the matching `DataKey::InstructorEarnings` counters
+    /// are debited by the withdrawn amounts.
+    ///
+    /// # Arguments
+    /// - `instructor`  — instructor address (must sign); also the recipient
+    /// - `withdrawals` — list of `(token, amount)` pairs to withdraw
+    ///
+    /// # Events
+    /// Emits a single `batch_withdrawal` event whose topic is
+    /// `(Symbol("batch_withdrawal"), instructor)` and whose payload is
+    /// `(instructor, total_tokens, total_withdrawn)`.
+    ///
+    /// # Errors
+    /// Panics when:
+    /// - `withdrawals` is empty ("batch_withdraw: withdrawals cannot be empty")
+    /// - any `amount <= 0` ("batch_withdraw: amount must be greater than zero")
+    /// - the same token appears more than once ("batch_withdraw: duplicate token")
+    /// - a token is not on the approved-token list
+    ///   ("batch_withdraw: token is not approved")
+    /// - the instructor's earnings for a token are insufficient
+    ///   ("batch_withdraw: insufficient earnings")
+    ///
+    /// All validation happens before any transfer, and the whole invocation
+    /// reverts atomically if any transfer fails, so a partially applied batch
+    /// withdrawal is never observable.
+    pub fn batch_withdraw_earnings(
+        env: Env,
+        instructor: Address,
+        withdrawals: Vec<(Address, i128)>,
+    ) {
+        instructor.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if withdrawals.is_empty() {
+            panic!("batch_withdraw: withdrawals cannot be empty");
+        }
+
+        // First pass: validate every entry before touching any state or token.
+        let mut total_withdrawn: i128 = 0;
+        for i in 0..withdrawals.len() {
+            let (token, amount) = withdrawals.get(i).unwrap();
+
+            if amount <= 0 {
+                panic!("batch_withdraw: amount must be greater than zero");
+            }
+
+            if !env
+                .storage()
+                .instance()
+                .get::<DataKey, bool>(&DataKey::ApprovedToken(token.clone()))
+                .unwrap_or(false)
+            {
+                panic!("batch_withdraw: token is not approved");
+            }
+
+            // Reject duplicate tokens so the same earnings counter is never
+            // debited twice within one batch.
+            for j in 0..i {
+                let (prev_token, _) = withdrawals.get(j).unwrap();
+                if prev_token == token {
+                    panic!("batch_withdraw: duplicate token");
+                }
+            }
+
+            let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
+            let current: i128 = env
+                .storage()
+                .persistent()
+                .get(&earnings_key)
+                .unwrap_or(0);
+            if current < amount {
+                panic!("batch_withdraw: insufficient earnings");
+            }
+
+            total_withdrawn = total_withdrawn
+                .checked_add(amount)
+                .unwrap_or_else(|| panic!("batch_withdraw: total amount overflow"));
+        }
+
+        // Second pass: debit earnings and transfer tokens.
+        for i in 0..withdrawals.len() {
+            let (token, amount) = withdrawals.get(i).unwrap();
+            let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
+            let current: i128 = env
+                .storage()
+                .persistent()
+                .get(&earnings_key)
+                .unwrap_or(0);
+
+            env.storage()
+                .persistent()
+                .set(&earnings_key, &(current - amount));
+            Self::extend_persistent_ttl(&env, &earnings_key);
+
+            let token_client = token::Client::new(&env, &token);
+            token_client.transfer(&env.current_contract_address(), &instructor, &amount);
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "batch_withdrawal"), instructor.clone()),
+            (instructor, withdrawals.len(), total_withdrawn),
         );
     }
 
@@ -5864,6 +5998,64 @@ impl SorobanLardContract {
         cert
     }
 
+    /// Look up the certificate issued to a specific student for a specific
+    /// course without knowing the certificate ID in advance.
+    ///
+    /// This is a convenience wrapper around `get_certificate` for callers that
+    /// have a (student, course_id) pair but not the certificate ID. It scans
+    /// the course's certificate index (populated by `issue_certificate`) and
+    /// returns the first non-revoked certificate whose `student` field matches
+    /// the requested address, or `None` if no such certificate exists.
+    ///
+    /// # Authorization
+    /// Only the student themselves, the course instructor, or the admin may
+    /// call this function (same rules as `get_certificate`).
+    ///
+    /// # Arguments
+    /// - `caller`    — authenticated caller (must be student, instructor, or admin)
+    /// - `student`   — the student whose certificate to look up
+    /// - `course_id` — the course to search within
+    ///
+    /// # Returns
+    /// `Some(Certificate)` if a certificate was issued to `student` for
+    /// `course_id` and has not been revoked, otherwise `None`.
+    pub fn get_certificate_by_student_and_course(
+        env: Env,
+        caller: Address,
+        student: Address,
+        course_id: String,
+    ) -> Option<Certificate> {
+        caller.require_auth();
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        let is_instructor = caller == course.instructor;
+        let is_student = caller == student;
+
+        if !is_student && !is_admin && !is_instructor {
+            panic!("unauthorized");
+        }
+
+        let cert_ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseCertificates(course_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        for i in 0..cert_ids.len() {
+            let cert_id = cert_ids.get(i).unwrap();
+            if let Some(cert) = Self::get_certificate_internal(&env, &cert_id) {
+                if cert.student == student && !cert.revoked {
+                    return Some(cert);
+                }
+            }
+        }
+
+        None
+    }
+
     /// List every certificate ID issued for a course, in issuance order.
     ///
     /// Populated by `issue_certificate` as an append-only index and consumed by
@@ -6044,7 +6236,16 @@ impl SorobanLardContract {
             .unwrap_or(false)
     }
 
-    fn course_fee_override_bps(course: &Course) -> Option<u32> {
+    fn course_fee_override_bps(env: &Env, course: &Course) -> Option<u32> {
+        // First, check for an admin-approved per-course fee override in storage.
+        if let Some(approved_bps) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, u32>(&DataKey2::CourseFeeOverrideBps(course.id.clone()))
+        {
+            return Some(approved_bps);
+        }
+        // Fall back to the registration-time override encoded in `platform_fee_percent`.
         // `platform_fee_percent == 0` means "follow the live token rate";
         // any other value is an explicit override captured at registration.
         if course.platform_fee_percent == 0 {
@@ -6340,6 +6541,31 @@ impl SorobanLardContract {
     // FEE & RISK MANAGEMENT
     // ============================================================
 
+    /// Private helper: returns the `FeeConfig` for a token, falling back to the
+    /// platform default when no per-token config has been set. Equivalent to
+    /// the public `get_fee_config` but takes `&Env` for use in internal call
+    /// paths.
+    fn get_fee_config_internal(env: &Env, token: &Address) -> FeeConfig {
+        if let Some(cfg) = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig(token.clone()))
+        {
+            cfg
+        } else {
+            let default_pct: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::DefaultFee)
+                .unwrap_or(20u32);
+            FeeConfig {
+                fee_bps: default_pct
+                    .checked_mul(100)
+                    .expect("DefaultFee out of expected range [0, 100]: overflow would indicate validation bug"),
+            }
+        }
+    }
+
     /// Admin sets or updates the per-token fee configuration.
     /// `fee_bps` (0-10000): e.g. 2000 = 20%, 500 = 5%, 0 = free.
     pub fn set_fee_config(env: Env, admin: Address, token: Address, fee_bps: u32) {
@@ -6384,6 +6610,152 @@ impl SorobanLardContract {
                     .expect("DefaultFee out of expected range [0, 100]: overflow would indicate validation bug"),
             }
         }
+    }
+
+    /// Instructor proposes a per-course platform fee override.
+    ///
+    /// The override replaces the token's default platform fee for enrollments
+    /// in this course only. It must be at least the token's current default
+    /// fee (instructors cannot undercut the platform minimum). The proposal
+    /// is stored as `PendingCourseFeeOverride` and does not take effect until
+    /// an admin calls `approve_course_fee_override`.
+    ///
+    /// # Arguments
+    /// - `instructor`   — the course instructor (must sign)
+    /// - `course_id`    — the course to propose the fee override for
+    /// - `override_bps` — proposed fee in basis points (0–10000)
+    ///
+    /// # Panics
+    /// - If the course does not exist or the caller is not the instructor
+    /// - If `override_bps` exceeds 10000
+    /// - If `override_bps` is below the token's current default fee
+    pub fn propose_course_fee_override(
+        env: Env,
+        instructor: Address,
+        course_id: String,
+        override_bps: u32,
+    ) {
+        instructor.require_auth();
+
+        if override_bps > 10000 {
+            panic!("override_bps cannot exceed 10000");
+        }
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        if instructor != course.instructor {
+            panic!("unauthorized: only the course instructor may propose a fee override");
+        }
+
+        if course.status == CourseStatus::Archived {
+            panic!("cannot set fee override on archived course");
+        }
+
+        // The override must not undercut the platform minimum for this token.
+        let default_cfg = Self::get_fee_config_internal(&env, &course.token);
+        if override_bps < default_cfg.fee_bps {
+            panic!("override_bps cannot be below the platform minimum fee for this token");
+        }
+
+        let pending_key = DataKey2::PendingCourseFeeOverride(course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&pending_key, &override_bps);
+        Self::extend_persistent_ttl(&env, &pending_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_fee_override_proposed"),
+                course_id.clone(),
+            ),
+            (instructor, override_bps),
+        );
+    }
+
+    /// Admin approves a pending per-course fee override proposed by the instructor.
+    ///
+    /// Once approved, `CourseFeeOverrideBps` is written and the pending proposal
+    /// is cleared. Subsequent enrollments in this course will use `override_bps`
+    /// as the platform fee instead of the token's default.
+    ///
+    /// # Arguments
+    /// - `admin`     — admin address (must sign)
+    /// - `course_id` — the course whose pending override to approve
+    ///
+    /// # Panics
+    /// - If the course does not exist
+    /// - If no pending proposal exists for this course
+    pub fn approve_course_fee_override(env: Env, admin: Address, course_id: String) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "approve_course_fee_override");
+
+        Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let pending_key = DataKey2::PendingCourseFeeOverride(course_id.clone());
+        let override_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .unwrap_or_else(|| panic!("no pending fee override for this course"));
+
+        env.storage().persistent().remove(&pending_key);
+
+        let approved_key = DataKey2::CourseFeeOverrideBps(course_id.clone());
+        env.storage()
+            .persistent()
+            .set(&approved_key, &override_bps);
+        Self::extend_persistent_ttl(&env, &approved_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_fee_override_approved"),
+                course_id.clone(),
+            ),
+            (admin, override_bps),
+        );
+    }
+
+    /// Admin clears an approved per-course fee override, reverting the course
+    /// to the token's default platform fee.
+    ///
+    /// Also removes any pending (not yet approved) proposal for the same course.
+    ///
+    /// # Arguments
+    /// - `admin`     — admin address (must sign)
+    /// - `course_id` — the course whose override to clear
+    pub fn clear_course_fee_override(env: Env, admin: Address, course_id: String) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "clear_course_fee_override");
+
+        Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+
+        let approved_key = DataKey2::CourseFeeOverrideBps(course_id.clone());
+        let pending_key = DataKey2::PendingCourseFeeOverride(course_id.clone());
+
+        env.storage().persistent().remove(&approved_key);
+        env.storage().persistent().remove(&pending_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_fee_override_cleared"),
+                course_id.clone(),
+            ),
+            (admin, course_id),
+        );
+    }
+
+    /// Get the active per-course fee override in basis points, or `None` if no
+    /// approved override exists for this course.
+    ///
+    /// A pending (not yet admin-approved) proposal is not returned here — only
+    /// approved overrides affect enrollment fee calculations.
+    pub fn get_course_fee_override(env: Env, course_id: String) -> Option<u32> {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::CourseFeeOverrideBps(course_id))
     }
 
     /// Admin sets the arbitration fee configuration — the minimum fee
@@ -7019,6 +7391,8 @@ impl SorobanLardContract {
             ),
             event,
         );
+
+        Self::assert_solvency_invariant(&env, &case.token);
     }
 
     /// Permissionlessly settle an arbitration case whose admin-resolution SLA
@@ -7079,6 +7453,8 @@ impl SorobanLardContract {
                 env.ledger().sequence(),
             ),
         );
+
+        Self::assert_solvency_invariant(&env, &case.token);
     }
 
     /// Returns the admin-resolution SLA for arbitration cases, in ledgers.
@@ -7228,6 +7604,10 @@ impl SorobanLardContract {
             }
         }
 
+        if waitlist.len() >= Self::MAX_WAITLIST_SIZE {
+            panic!("waitlist is full");
+        }
+
         waitlist.push_back(student.clone());
         env.storage().persistent().set(&waitlist_key, &waitlist);
         Self::extend_persistent_ttl(&env, &waitlist_key);
@@ -7296,6 +7676,133 @@ impl SorobanLardContract {
     pub fn get_waitlist(env: Env, course_id: String) -> Option<Vec<Address>> {
         let waitlist_key = DataKey::CourseWaitlist(course_id);
         env.storage().persistent().get(&waitlist_key)
+    }
+
+    // ----------------------------------------------------------
+    // SOLVENCY INVARIANT (#231)
+    // ----------------------------------------------------------
+
+    /// Compute the total amount of `token` the contract owes to instructors
+    /// (unwithdrawn `InstructorEarnings`) plus any escrowed arbitration fees
+    /// held for open cases denominated in `token`.
+    ///
+    /// This is a pure read helper: it never moves tokens and never mutates
+    /// storage. It relies on the documented token assumptions (standard,
+    /// fee-free, non-rebasing SAC-style tokens) so that the contract's real
+    /// token balance is expected to be at least this owed amount.
+    ///
+    /// The instructor-earnings side is tracked per `(instructor, token)` key.
+    /// Because Soroban persistent storage cannot be enumerated, the set of
+    /// instructors that have ever earned in `token` is tracked in the
+    /// append-only `DataKey2::TokenEarners(token)` index, which is written by
+    /// `credit_instructor_earnings`.
+    pub fn compute_owed_for_token(env: &Env, token: &Address) -> i128 {
+        let mut owed: i128 = 0;
+
+        // Sum unwithdrawn instructor earnings for this token.
+        let earners_key = DataKey2::TokenEarners(token.clone());
+        let earners: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&earners_key)
+            .unwrap_or_else(|| Vec::new(env));
+        for i in 0..earners.len() {
+            let instructor = earners.get(i).unwrap();
+            let earnings: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::InstructorEarnings(instructor, token.clone()))
+                .unwrap_or(0);
+            owed = owed
+                .checked_add(earnings)
+                .unwrap_or_else(|| panic!("solvency owed overflow"));
+        }
+
+        // Add escrowed arbitration fees for open cases denominated in this token.
+        let cases_key = DataKey2::TokenOpenArbitrationCases(token.clone());
+        let case_keys: Vec<ArbitrationCaseKey> = env
+            .storage()
+            .persistent()
+            .get(&cases_key)
+            .unwrap_or_else(|| Vec::new(env));
+        for i in 0..case_keys.len() {
+            let key = case_keys.get(i).unwrap();
+            if let Some(case) = env
+                .storage()
+                .persistent()
+                .get::<ArbitrationCaseKey, ArbitrationCase>(&key)
+            {
+                if case.status == DisputeStatus::Open {
+                    owed = owed
+                        .checked_add(case.fee_paid)
+                        .unwrap_or_else(|| panic!("solvency owed overflow"));
+                }
+            }
+        }
+
+        owed
+    }
+
+    /// Assert that the contract's real token balance is at least the total
+    /// amount it owes for `token` (unwithdrawn instructor earnings plus
+    /// escrowed arbitration fees for open cases).
+    ///
+    /// Panics with `"solvency invariant violated"` if the balance is short,
+    /// catching any accounting drift immediately at the end of a token-moving
+    /// entry point. This helper never moves tokens.
+    pub fn assert_solvency_invariant(env: &Env, token: &Address) {
+        let owed = Self::compute_owed_for_token(env, token);
+        let token_client = token::Client::new(env, token);
+        let balance = token_client.balance(&env.current_contract_address());
+        if balance < owed {
+            panic!("solvency invariant violated");
+        }
+    }
+
+    /// Public read-only solvency check for `token`.
+    ///
+    /// Returns `(owed, balance)` where `owed` is the sum of unwithdrawn
+    /// instructor earnings plus escrowed arbitration fees for open cases
+    /// denominated in `token`, and `balance` is the contract's real token
+    /// balance. Panics with `"solvency invariant violated"` if
+    /// `balance < owed`. Never moves tokens.
+    pub fn check_solvency_invariant(env: Env, token: Address) -> (i128, i128) {
+        let owed = Self::compute_owed_for_token(&env, &token);
+        let token_client = token::Client::new(&env, &token);
+        let balance = token_client.balance(&env.current_contract_address());
+        if balance < owed {
+            panic!("solvency invariant violated");
+        }
+        (owed, balance)
+    }
+
+    /// Return the number of enrollments recorded for a course.
+    ///
+    /// This is a read-only query intended for dashboards and indexers. It
+    /// requires no authentication and mutates no state.
+    ///
+    /// The count is read from the course's `total_enrollments` counter, which
+    /// is incremented on every successful enrollment (including waitlist
+    /// promotions) and is never decremented, so it reflects the total number
+    /// of students who have ever enrolled in the course.
+    ///
+    /// # Arguments
+    /// - `course_id` — the course to query
+    ///
+    /// # Returns
+    /// The total number of enrollments for the course (`0` for a course with
+    /// no enrollments yet).
+    ///
+    /// # Events
+    /// None — this function emits no events.
+    ///
+    /// # Panics
+    /// - `"course not found"` — if no course exists with the given `course_id`
+    ///   (including archived courses, which are moved to `ArchivedCourse`).
+    pub fn get_enrollment_count_by_course(env: Env, course_id: String) -> u32 {
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+        course.total_enrollments
     }
 
     /// Internal helper to promote the first waitlisted student to enrolled status
