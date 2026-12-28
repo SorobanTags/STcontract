@@ -4387,7 +4387,7 @@ fn test_transfer_admin_rejects_same_new_admin_and_secondary() {
 }
 
 #[test]
-fn test_certificate_expiry_behavior() {
+fn test_invariant_inv13_certificate_expiry_boundary() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
     let student = Address::generate(&env);
@@ -7289,6 +7289,82 @@ fn test_batch_enroll_blocked_during_platform_pause() {
 }
 
 // ============================================================
+// PAUSE PLATFORM BLOCKS REGISTER / WITHDRAW TESTS (#166)
+// ============================================================
+
+#[test]
+#[should_panic(expected = "platform is paused")]
+fn test_register_course_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.pause_platform(&admin);
+
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-PAUSE-REG"),
+        &100_000_000i128,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+}
+
+#[test]
+#[should_panic(expected = "platform is paused")]
+fn test_withdraw_earnings_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    // Register and approve course so instructor earns fees
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PAUSE-WD",
+        100_000_000,
+    );
+
+    // Student enrolls so instructor has earnings
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    client.enroll(&student, &String::from_str(&env, "COURSE-PAUSE-WD"));
+
+    // Pause the platform
+    client.pause_platform(&admin);
+
+    // Withdraw should be rejected while paused
+    client.withdraw_earnings(&instructor, &token_id, &0i128);
+}
+
+#[test]
+#[should_panic(expected = "platform is paused")]
+fn test_enroll_blocked_during_platform_pause_166() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PAUSE-ENR",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.pause_platform(&admin);
+    client.enroll(&student, &String::from_str(&env, "COURSE-PAUSE-ENR"));
+}
+
+// ============================================================
 // PLATFORM ENROLLMENT CAP TESTS (#128)
 // ============================================================
 
@@ -8879,7 +8955,7 @@ fn test_issue_146_rerevocation_after_successful_challenge() {
 // non-default fee, the instructor must pass a non-zero override.
 
 #[test]
-fn test_issue_75_zero_fee_override_inherits_global_default() {
+fn test_invariant_inv11_zero_fee_override_inherits_default() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
@@ -9075,7 +9151,7 @@ fn count_certificate_issued_events(env: &Env, contract_id: &Address) -> u32 {
 }
 
 #[test]
-fn test_issue_83_missing_instructor_signature_rejected() {
+fn test_invariant_inv14_issuance_rejects_bad_instructor_signature() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
@@ -9191,7 +9267,7 @@ fn test_issue_83_mismatched_instructor_signature_rejected() {
 // `verify_certificate` returns false.
 
 #[test]
-fn test_issue_84_challenge_period_boundaries() {
+fn test_invariant_inv12_challenge_period_boundaries() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
@@ -13896,6 +13972,30 @@ mod invariants {
             &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
         );
     }
+
+    /// INV-15 — archived courses remain readable but cannot accept enrollments.
+    #[test]
+    #[should_panic(expected = "course is not available for enrollment")]
+    fn test_invariant_inv15_archived_courses_accept_no_enrollment() {
+        let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+        let student = Address::generate(&env);
+
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            "COURSE-INV-15",
+            0,
+        );
+        let course_id = String::from_str(&env, "COURSE-INV-15");
+
+        client.pause_course(&admin, &course_id);
+        client.archive_course(&admin, &sec_admin, &course_id, &None);
+        client.enroll(&student, &course_id);
+    }
 }
 // NON-STANDARD TOKEN MOCK  (#138, #139)
 // ============================================================
@@ -16498,6 +16598,7 @@ fn test_issue_183_mark_completed_allowed_once_min_ledgers_passed() {
     let client = SorobanLardContractClient::new(&env, &contract_id);
     client.update_min_completion_ledgers(&admin, &50u32);
     assert_eq!(client.get_min_completion_ledgers(), 50);
+
     register_and_approve_course(
         &env,
         &client,
@@ -16515,13 +16616,24 @@ fn test_issue_183_mark_completed_allowed_once_min_ledgers_passed() {
     assert!(client
         .try_mark_completed(&admin, &student, &course_id, &None)
         .is_err());
-    let enrollment = client.get_enrollment(&student, &student, &course_id);
-    assert!(!enrollment.unwrap().completed);
+    let enrollment = client.get_en
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-173-UPD",
+        100_000_000,
+    );
 
-    advance_ledgers(&env, 1);
-    client.mark_completed(&admin, &student, &course_id, &None);
-    let enrollment = client.get_enrollment(&student, &student, &course_id);
-    assert!(enrollment.unwrap().completed);
+    client.freeze_instructor(&admin, &instructor);
+    client.update_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-173-UPD"),
+        &Some(200_000_000i128),
+        &None,
+    );
 }
 
 #[test]
