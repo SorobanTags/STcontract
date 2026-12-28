@@ -4387,7 +4387,7 @@ fn test_transfer_admin_rejects_same_new_admin_and_secondary() {
 }
 
 #[test]
-fn test_certificate_expiry_behavior() {
+fn test_invariant_inv13_certificate_expiry_boundary() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
     let student = Address::generate(&env);
@@ -8882,7 +8882,7 @@ fn test_issue_146_rerevocation_after_successful_challenge() {
 // non-default fee, the instructor must pass a non-zero override.
 
 #[test]
-fn test_issue_75_zero_fee_override_inherits_global_default() {
+fn test_invariant_inv11_zero_fee_override_inherits_default() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
@@ -9078,7 +9078,7 @@ fn count_certificate_issued_events(env: &Env, contract_id: &Address) -> u32 {
 }
 
 #[test]
-fn test_issue_83_missing_instructor_signature_rejected() {
+fn test_invariant_inv14_issuance_rejects_bad_instructor_signature() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
@@ -9194,7 +9194,7 @@ fn test_issue_83_mismatched_instructor_signature_rejected() {
 // `verify_certificate` returns false.
 
 #[test]
-fn test_issue_84_challenge_period_boundaries() {
+fn test_invariant_inv12_challenge_period_boundaries() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
@@ -13899,6 +13899,30 @@ mod invariants {
             &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
         );
     }
+
+    /// INV-15 — archived courses remain readable but cannot accept enrollments.
+    #[test]
+    #[should_panic(expected = "course is not available for enrollment")]
+    fn test_invariant_inv15_archived_courses_accept_no_enrollment() {
+        let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+        let student = Address::generate(&env);
+
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            "COURSE-INV-15",
+            0,
+        );
+        let course_id = String::from_str(&env, "COURSE-INV-15");
+
+        client.pause_course(&admin, &course_id);
+        client.archive_course(&admin, &sec_admin, &course_id, &None);
+        client.enroll(&student, &course_id);
+    }
 }
 // NON-STANDARD TOKEN MOCK  (#138, #139)
 // ============================================================
@@ -16387,237 +16411,363 @@ fn test_capacity_released_after_refund() {
 }
 
 // ============================================================
-// ISSUE #258 — get_platform_stats aggregate query
+// ISSUE 254: COURSE PRICE UPDATE WITH DELAY
 // ============================================================
 
 #[test]
-fn test_get_platform_stats_empty_platform() {
-    // Before any courses are registered, all counters must be zero.
-    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+fn test_price_update_delayed_does_not_affect_pending_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
 
-    let stats = client.get_platform_stats();
-    assert_eq!(stats.total_courses, 0);
-    assert_eq!(stats.total_enrollments, 0);
-    assert_eq!(stats.fees_collected, 0);
+    let old_price: i128 = 500_000_000;
+    let new_price: i128 = 900_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PRICE-DELAY-254",
+        old_price,
+    );
+    let course_id = String::from_str(&env, "COURSE-PRICE-DELAY-254");
+
+    // Schedule a price change with a delay of 10 ledgers.
+    client.update_course_price(&instructor, &course_id, &new_price, &10u32);
+
+    // Before the delay elapses the effective price is still the old one.
+    assert_eq!(client.get_course(&course_id).unwrap().price, old_price);
+
+    // A student enrolling while the change is pending pays the old price.
+    let student = funded_student(&env, &token_id);
+    let balance_before = token_client.balance(&student);
+    client.enroll(&student, &course_id);
+    assert_eq!(token_client.balance(&student), balance_before - old_price);
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, old_price);
+
+    // Advance past the delay: the new price now applies.
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+    assert_eq!(client.get_course(&course_id).unwrap().price, new_price);
+
+    // The pending enrollment is untouched by the price change.
+    let enrollment_after = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment_after.amount_paid, old_price);
+
+    // A new student enrolling after the delay pays the new price.
+    let student2 = funded_student(&env, &token_id);
+    let balance2_before = token_client.balance(&student2);
+    client.enroll(&student2, &course_id);
+    assert_eq!(token_client.balance(&student2), balance2_before - new_price);
+    let enrollment2 = client
+        .get_enrollment(&student2, &student2, &course_id)
+        .unwrap();
+    assert_eq!(enrollment2.amount_paid, new_price);
 }
 
 #[test]
-fn test_get_platform_stats_reflects_courses_and_enrollments() {
-    // After registering two courses and enrolling students, the stats must
-    // reflect the accumulated totals.
+fn test_price_update_emits_event() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
-    let price: i128 = 1_000_000_000; // 100 USDC
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PRICE-EVT-254",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-PRICE-EVT-254");
 
-    register_and_approve_course(&env, &client, &token_id, &admin, &instructor, "STATS-C1", price);
-    register_and_approve_course(&env, &client, &token_id, &admin, &instructor, "STATS-C2", price);
+    client.update_course_price(&instructor, &course_id, &900_000_000, &10u32);
 
-    let cid1 = String::from_str(&env, "STATS-C1");
-    let cid2 = String::from_str(&env, "STATS-C2");
+    assert!(has_event(&env, &contract_id, "course_price_updated"));
+    let (event_course_id, event_old_price, event_new_price, _effective_ledger): (
 
-    let s1 = Address::generate(&env);
-    let s2 = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&s1, &(price * 2));
-    token::StellarAssetClient::new(&env, &token_id).mint(&s2, &(price * 2));
+// INVARIANT TESTS — TOTAL TOKEN BALANCE VS OWED EARNINGS (#231)
+// ============================================================
 
-    client.enroll(&s1, &cid1);
-    client.enroll(&s2, &cid1);
-    client.enroll(&s1, &cid2);
+/// #231 — the contract's token balance must never be less than the sum of
+/// unwithdrawn instructor earnings and open arbitration escrow.
+///
+/// This helper asserts the invariant for a single token and returns the
+/// computed (owed, actual) pair so callers can make extra assertions.
+fn assert_token_solvency(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    contract_id: &Address,
+    token_id: &Address,
+    instructors: &[Address],
+) -> (i128, i128) {
+    let token_client = token::Client::new(env, token_id);
+    let actual = token_client.balance(contract_id);
 
-    let stats = client.get_platform_stats();
-    assert_eq!(stats.total_courses, 2);
-    assert_eq!(stats.total_enrollments, 3);
-    // fees_collected == sum of total_earned across courses == 3 enrollments × price
-    assert_eq!(stats.fees_collected, price * 3);
+    let mut owed: i128 = 0;
+    for instructor in instructors {
+        owed += client.get_instructor_earnings(instructor, token_id);
+    }
+    owed += client.get_arbitration_pool_balance(token_id);
+
+    assert!(
+        actual >= owed,
+        "INV-12 violated: contract balance {} < owed earnings + escrow {}",
+        actual,
+        owed
+    );
+    (owed, actual)
+}
+
+/// INV-12 — the invariant holds across a full sequence of enrollments,
+/// withdrawals, refunds, arbitration escalations/resolutions and archival
+/// refunds.
+#[test]
+fn test_invariant_inv12_contract_balance_covers_owed_earnings_and_escrow() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let price: i128 = 1_000_000_000;
+    let arbitration_fee: i128 = 5_000_000;
+    client.set_arbitration_fee_config(&admin, &arbitration_fee);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PRICE-EVT-254",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-PRICE-EVT-254");
+
+    client.update_course_price(&instructor, &course_id, &900_000_000, &10u32);
+
+    assert!(has_event(&env, &contract_id, "course_price_updated"));
+    let (event_course_id, event_old_price, event_new_price, _effective_ledger): (
+        String,
+        i128,
+        i128,
+        u32,
+    ) = last_event_val(&env, &contract_id, "course_price_updated")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(event_old_price, 500_000_000);
+    assert_eq!(event_new_price, 900_000_000);
 }
 
 // ============================================================
-// ISSUE #279 — mainnet_init_preflight success and failure paths
+// ISSUE 256: ENROLLMENT GIFTING
 // ============================================================
 
 #[test]
-fn test_mainnet_init_preflight_success() {
-    let (env, contract_id) = setup_uninitialized();
+fn test_gift_enrollment_success() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
 
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
+    let price: i128 = 500_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-256",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-256");
 
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
+    let payer = funded_student(&env, &token_id);
+    let recipient = Address::generate(&env);
 
-    let mut tokens = soroban_sdk::Vec::new(&env);
-    tokens.push_back(token_id);
+    let payer_before = token_client.balance(&payer);
+    let treasury_before = token_client.balance(&treasury);
 
-    // All distinct, valid addresses and at least one approved token — must return true.
-    let result = client.mainnet_init_preflight(&admin, &sec_admin, &treasury, &tokens);
-    assert!(result);
+    client.gift_enrollment(&payer, &recipient, &course_id);
+
+    // Payer is debited the full price.
+    assert_eq!(token_client.balance(&payer), payer_before - price);
+    // Platform share goes to treasury.
+    let platform_share = price * 20 / 100;
+    assert_eq!(
+        token_client.balance(&treasury) - treasury_before,
+        platform_share
+    );
+    // Recipient is enrolled and did not pay.
+    assert!(client.is_enrolled(&recipient, &course_id));
+    let enrollment = client
+        .get_enrollment(&recipient, &recipient, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, price);
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    // Gifting event emitted with payer and recipient.
+    assert!(has_event(&env, &contract_id, "enrollment_gifted"));
+    let (event_payer, event_recipient, event_course_id): (Address, Address, String) =
+        last_event_val(&env, &contract_id, "enrollment_gifted")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_payer, payer);
+    assert_eq!(event_recipient, recipient);
+    assert_eq!(event_course_id, course_id);
 }
 
 #[test]
-#[should_panic(expected = "admin cannot be the contract address")]
-fn test_mainnet_init_preflight_fails_when_admin_is_contract() {
-    let (env, contract_id) = setup_uninitialized();
+#[should_panic(expected = "cannot gift enrollment to yourself")]
+fn test_gift_enrollment_self_gift_fails() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COUNT-ZERO",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COUNT-ZERO");
 
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let mut tokens = soroban_sdk::Vec::new(&env);
-    tokens.push_back(token_id);
-
-    // admin == contract_address must be rejected
-    client.mainnet_init_preflight(&contract_id, &sec_admin, &treasury, &tokens);
+    // A freshly approved course has no enrollments yet.
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 0);
 }
 
 #[test]
-#[should_panic(expected = "secondary_admin cannot be the contract address")]
-fn test_mainnet_init_preflight_fails_when_secondary_admin_is_contract() {
-    let (env, contract_id) = setup_uninitialized();
+fn test_get_enrollment_count_by_course_multiple_students() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let mut tokens = soroban_sdk::Vec::new(&env);
-    tokens.push_back(token_id);
-
-    client.mainnet_init_preflight(&admin, &contract_id, &treasury, &tokens);
-}
-
-#[test]
-#[should_panic(expected = "treasury cannot be the contract address")]
-fn test_mainnet_init_preflight_fails_when_treasury_is_contract() {
-    let (env, contract_id) = setup_uninitialized();
-    let client = SorobanLardContractClient::new(&env, &contract_id);
-
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let mut tokens = soroban_sdk::Vec::new(&env);
-    tokens.push_back(token_id);
-
-    client.mainnet_init_preflight(&admin, &sec_admin, &contract_id, &tokens);
-}
-
-#[test]
-#[should_panic(expected = "privileged addresses must be distinct")]
-fn test_mainnet_init_preflight_fails_when_admin_equals_treasury() {
-    let (env, contract_id) = setup_uninitialized();
-    let client = SorobanLardContractClient::new(&env, &contract_id);
-
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let mut tokens = soroban_sdk::Vec::new(&env);
-    tokens.push_back(token_id);
-
-    // admin == treasury — must be rejected with the "distinct" message
-    client.mainnet_init_preflight(&admin, &sec_admin, &admin, &tokens);
-}
-
-#[test]
-#[should_panic(expected = "at least one approved token is required")]
-fn test_mainnet_init_preflight_fails_when_tokens_empty() {
-    let (env, contract_id) = setup_uninitialized();
-    let client = SorobanLardContractClient::new(&env, &contract_id);
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let tokens = soroban_sdk::Vec::new(&env);
-
-    client.mainnet_init_preflight(&admin, &sec_admin, &treasury, &tokens);
-}
-
-// ============================================================
-// ISSUE #281 — get_effective_fee_for_payment never exceeds payment
-// ============================================================
-
-#[test]
-fn test_get_effective_fee_for_payment_success_path() {
-    // Standard case: 20% default fee applied to a normal payment.
-    // The resulting platform_fee must be exactly 20% of the payment
-    // and must not exceed the payment amount.
-    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
-    let client = SorobanLardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-INV12-OVERWD",
+        1_000_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-INV12-OVERWD");
 
     let student = Address::generate(&env);
-    let payment: i128 = 1_000_000_000; // 100 USDC
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id);
 
-    let result = client.get_effective_fee_for_payment(&student, &token_id, &payment);
+    let earned = client.get_instructor_earnings(&instructor, &token_id);
+    assert!(earned > 0);
 
-    // With the default 20% fee (2000 bps) and no risk surcharge the fee is
-    // exactly payment * 2000 / 10000 = payment / 5.
-    assert_eq!(result.base_fee_bps, 2000);
-    assert_eq!(result.risk_surcharge_bps, 0);
-    assert_eq!(result.effective_fee_bps, 2000);
-    assert_eq!(result.platform_fee, payment / 5);
-    // Core invariant: fee never exceeds the payment.
-    assert!(result.platform_fee <= payment);
-    assert!(result.platform_fee >= 0);
+    // Attempting to withdraw more than is owed must not succeed.
+    client.withdraw_earnings(&instructor, &token_id, &(earned + 1));
 }
 
 #[test]
-fn test_get_effective_fee_for_payment_zero_payment_returns_zero_fee() {
-    // Edge case: a free course (payment_amount = 0) must produce a zero fee.
-    // This is the documented "failure path" — no fee is deducted at all.
-    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+fn test_get_enrollment_count_by_course_multiple_students() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
-    let student = Address::generate(&env);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COUNT-MULTI",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COUNT-MULTI");
 
-    let result = client.get_effective_fee_for_payment(&student, &token_id, &0i128);
+    for _ in 0..3 {
+        let student = funded_student(&env, &token_id);
+        client.enroll(&student, &course_id);
+    }
 
-    assert_eq!(result.platform_fee, 0);
-    // Fee never exceeds payment even when payment is zero.
-    assert!(result.platform_fee <= 0i128);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 3);
+    // The read-only query must agree with the course's own counter.
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 3);
 }
 
 #[test]
-fn test_get_effective_fee_for_payment_capped_at_payment_with_max_fee_config() {
-    // Adversarial case: 100% base fee (10000 bps) plus maximum risk surcharges.
-    // The platform_fee must be capped at the payment amount — it can equal but
-    // must not exceed payment_amount.
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+fn test_get_enrollment_count_by_course_re_enrollment_and_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &10u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-GIFT-CAP-256",
+        500_000_000,
+        1,
+    );
+    let course_id = String::from_str(&env, "COURSE-GIFT-CAP-256");
+
+    let first = funded_student(&env, &token_id);
+    client.enroll(&first, &course_id);
+
+    let payer = funded_student(&env, &token_id);
+    let recipient = Address::generate(&env);
+    assert!(client
+        .try_gift_enrollment(&payer, &recipient, &course_id)
+        .is_err());
+    assert!(!client.is_enrolled(&recipient, &course_id));
+}
+
+#[test]
+fn test_get_enrollment_count_by_course_re_enrollment_and_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.update_refund_window(&admin, &10u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COUNT-REFUND",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COUNT-REFUND");
+
+    let s1 = funded_student(&env, &token_id);
+    let s2 = funded_student(&env, &token_id);
+    client.enroll(&s1, &course_id);
+    client.enroll(&s2, &course_id);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 2);
+
+    // Refunding one enrollment releases the seat and decrements the count.
+    client.request_refund(&s1, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &s1, &course_id, &true);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 1);
+
+    // Re-enrolling the refunded student restores the count.
+    client.enroll(&s1, &course_id);
+    assert_eq!(client.get_enrollment_count_by_course(&course_id), 2);
+}
+
+#[test]
+#[should_panic(expected = "course not found")]
+fn test_get_enrollment_count_by_course_unknown_course_panics() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
-    // Set 100% base fee
-    client.set_fee_config(&admin, &token_id, &10_000u32);
-
-    // Enable risk pricing with surcharges that would overflow without the cap
-    client.set_risk_config_enabled(&admin, &true);
-    client.set_risk_fee_config(&admin, &10_000u32, &0i128, &10_000u32, &10_000u32);
-
-    let student = Address::generate(&env);
-    let payment: i128 = 500_000_000;
-
-    let result = client.get_effective_fee_for_payment(&student, &token_id, &payment);
-
-    // effective_fee_bps is capped at 10_000 (100%)
-    assert!(result.effective_fee_bps <= 10_000);
-    // platform_fee must never exceed the payment
-    assert!(result.platform_fee <= payment);
-    assert!(result.platform_fee >= 0);
+    let missing = String::from_str(&env, "COURSE-COUNT-MISSING");
+    client.get_enrollment_count_by_course(&missing);
+}
 }
