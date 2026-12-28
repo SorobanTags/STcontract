@@ -6709,6 +6709,9 @@ impl SorobanLardContract {
     /// use the same mechanism (see the dispute-system module docs). `caller`
     /// is recorded as the party entitled to a refund if they win or the case
     /// times out.
+    ///
+    /// Panics if the caller's dispute for this course is already open or was
+    /// already resolved by an admin, or if their enrollment was refunded.
     pub fn escalate_to_arbitration(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
 
@@ -6750,6 +6753,25 @@ impl SorobanLardContract {
             if existing.status == DisputeStatus::Open {
                 panic!("arbitration case already open for this dispute");
             }
+            // An admin ruling is final. A case that timed out (`AutoRefunded`)
+            // never received one, so it may be escalated again.
+            if existing.status != DisputeStatus::AutoRefunded {
+                panic!("arbitration case already resolved for this dispute");
+            }
+        }
+
+        // A refunded enrollment has nothing left to dispute. A student who has
+        // since re-enrolled holds an active enrollment and may escalate it.
+        let enrollment_key = DataKey::Enrollment(caller.clone(), course_id.clone());
+        if !env.storage().persistent().has(&enrollment_key) {
+            let history: Vec<Enrollment> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EnrollmentHistory(caller.clone(), course_id.clone()))
+                .unwrap_or_else(|| Vec::new(&env));
+            if history.last().is_some_and(|e| e.is_refunded) {
+                panic!("enrollment already refunded");
+            }
         }
 
         let token_client = token::Client::new(&env, &course.token);
@@ -6782,7 +6804,7 @@ impl SorobanLardContract {
         // Maintain the append-only course and student indexes so the full
         // dispute history can be enumerated without knowing every caller in
         // advance. A caller can only have one case record per course (the
-        // record is overwritten on re-escalation after resolution), so the
+        // record is overwritten on re-escalation after a timeout), so the
         // caller/course is only appended the first time it is seen.
         Self::append_course_arbitration_case(&env, &course_id, &caller);
         Self::append_student_arbitration_case(&env, &caller, &course_id);
