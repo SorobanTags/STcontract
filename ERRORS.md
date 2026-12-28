@@ -155,6 +155,10 @@ and update the backend mapping in the same PR.
 | `gift amount mismatch` / insufficient payment for gift | The payment provided does not cover the course price for the gifted enrollment. | `402` `PAYMENT_FAILED` |
 | `platform has reached maximum total enrollment capacity` | The platform is full; no new enrollments are accepted until a seat is released or the cap is raised. | `500` `CONTRACT_ERROR` |
 | `fee percentage cannot exceed 100` | The requested default fee exceeds the documented maximum (100 basis points). | `400` `INVALID_FEE` |
+
+| `enrollment cooldown active` (student re-enrolling in a course within the configured cooldown window after a refund) | You recently refunded this course and must wait before enrolling again. | `429` `ENROLLMENT_COOLDOWN_ACTIVE` |
+| `course is at max capacity` (enrollment attempted when the course has reached its configured capacity limit) | This course is full and is no longer accepting enrollments. | `409` `COURSE_AT_CAPACITY` |
+
 | Any other unexpected panic | Something went wrong processing your request. | `500` `CONTRACT_ERROR` |
 
 ## Approved-token validation
@@ -184,6 +188,22 @@ contains the instructor address and the list of `(token, amount)` pairs that
 were withdrawn, in the order they were supplied. The per-token `withdrawn`
 event is not emitted for batch withdrawals.
 
+## Enrollment cooldown after refund
+
+When a refund is processed for an enrollment, the contract may record a
+cooldown for that student and course. If the student attempts to enroll in the
+same course again before the cooldown window has elapsed, the contract panics
+with `enrollment cooldown active`. No payment is taken and no enrollment is
+created. Callers should treat this as `429 ENROLLMENT_COOLDOWN_ACTIVE` and
+surface the end-user meaning from the table.
+
+## Course capacity
+
+When a course has a configured maximum capacity and that capacity has been
+reached, further enrollment attempts panic with `course is at max capacity`.
+No payment is taken and no enrollment is created. Callers should treat this as
+`409 COURSE_AT_CAPACITY` and surface the end-user meaning from the table.
+
 ## Backend mapping convention
 
 The NestJS API wraps every contract invocation. When the simulated transaction
@@ -203,3 +223,5 @@ mapping in sync.
       panic conditions above and add regression tests covering each failure.
 - [ ] If this PR adds or changes a batch withdrawal condition or event, update
       the "Batch withdrawal" section and its regression tests.
+- [ ] If this PR adds or changes enrollment cooldown or course capacity
+      behavior, update the corresponding sections and their regression tests.
