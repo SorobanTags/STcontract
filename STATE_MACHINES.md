@@ -190,7 +190,57 @@ permanent and `challenge_revocation` panics.
 
 ---
 
+## 3. `Arbitration` lifecycle
+
+An arbitration is stored at `DataKey::Arbitration(arbitration_id)`. It is
+opened by a student who disputes a refund decision, and it is resolved either
+by an escalating vote from a panel of arbitrators or automatically when the
+voting window closes. The state is derived from the `status` field of the
+`Arbitration` struct plus the current ledger (for the timeout path).
+
+| State | How it is represented |
+|-------|-----------------------|
+| **None** | No `DataKey::Arbitration(arbitration_id)` key. |
+| **Open** | Key exists, `status == ArbitrationStatus::Open`. Votes are accepted while `ledger < voting_deadline`. |
+| **Resolved** | Key exists, `status == ArbitrationStatus::Resolved`. A quorum of votes agreed on `outcome` (uphold or overturn the refund decision). |
+| **AutoRefunded** | Key exists, `status == ArbitrationStatus::AutoRefunded`. The voting window closed without a quorum and the arbitration was closed in the student's favour by the timeout path. |
+
+```
+        open_arbitration()
+   None ───────────────────────▶ Open
+                                  │  │
+   vote_arbitration() (quorum) ───┘  │  resolve_arbitration_timeout()
+                                     │  (ledger >= voting_deadline, no quorum)
+                                     ▼
+                              ┌──────────────┐        ┌───────────────┐
+                              │   Resolved   │        │ AutoRefunded  │
+                              │  (terminal)  │        │  (terminal)   │
+                              └──────────────┘        └───────────────┘
+```
+
+### Transition table
+
+| # | From | To | Function | Caller | Guards (panics otherwise) |
+|---|------|----|----------|--------|---------------------------|
+| A1 | *(no record)* | `Open` | `open_arbitration` | Student (signs) | Student not blocked; a `RefundRequest(student, course_id)` exists and is `Rejected`; no `Arbitration` already exists for that request; `arbitration_id` unused; `voting_deadline` is in the future. |
+| A2 | `Open` | `Open` | `vote_arbitration` | Escalating caller (an address on the arbitrator panel, or an admin) | Arbitration exists and is `Open`; `ledger < voting_deadline`; caller has not already voted; caller is an eligible arbitrator for the course. Records the vote; status stays `Open` until a quorum is reached. |
+| A3 | `Open` | `Resolved` | `vote_arbitration` (quorum reached) | Escalating caller (see A2) | Same as A2, and this vote brings the tally to the required quorum. Sets `status = Resolved` and records `outcome`. |
+| A4 | `Open` | `AutoRefunded` | `resolve_arbitration_timeout` | **Any address** (permissionless) | Arbitration exists and is `Open`; `ledger >= voting_deadline`; no quorum was reached. Sets `status = AutoRefunded` and triggers the refund path in the student's favour. |
+| A5 | `Resolved` / `AutoRefunded` | *(unchanged)* | `vote_arbitration`, `resolve_arbitration_timeout` | Any | Terminal states: both functions panic because the arbitration is no longer `Open`. |
+
+### Resolved and AutoRefunded are terminal
+
+- **Resolved** has no outgoing transition. The outcome is final; a new
+  arbitration for the same refund request is rejected by the "no existing
+  arbitration" guard in A1.
+- **AutoRefunded** has no outgoing transition. It is reached only through the
+  permissionless timeout path (A4), which any address may call once
+  `voting_deadline` has passed.
+
+---
+
 ## Notes and known gaps
+=======
 
 These behaviours came up while writing the tables. They are recorded here
 rather than changed. Each is a candidate follow-up issue.

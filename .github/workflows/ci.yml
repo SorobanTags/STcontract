@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Weekly (Mondays 06:00 UTC): build and test against the latest soroban-sdk release.
+    - cron: '0 6 * * 1'
 
 env:
   CARGO_TERM_COLOR: always
@@ -220,3 +223,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build fuzz crate (compile check only)
         run: cargo build --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu
+
+  state-dump:
+    name: State Dump Script Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise scripts/dump_state.sh
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/dump_state.sh ]; then
+            echo "ERROR: scripts/dump_state.sh not found"
+            exit 1
+          fi
+          bash -n scripts/dump_state.sh
+          bash scripts/dump_state.sh --help > /dev/null
+          bash scripts/dump_state.sh
+
+  latest-sdk:
+    name: Latest soroban-sdk (weekly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Update soroban-sdk to the latest release
+        run: |
+          set -euo pipefail
+          cargo update -p soroban-sdk
+          cargo tree -p soroban-sdk --depth 0
+      - name: Build against latest soroban-sdk
+        run: cargo build --workspace --all-targets
+      - name: Run unit tests against latest soroban-sdk
+        run: cargo test --workspace -- --skip proptests
+        env:
+          RUST_BACKTRACE: 1

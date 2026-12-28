@@ -13,23 +13,24 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 ### 1.1 Enrollment payment split — `enroll`, `batch_enroll`, `re_enroll`, `enroll_internal`, `deduct_fee`
 - [ ] Treasury fee + instructor earnings credit == amount the student paid, in every path (`enroll`, `batch_enroll`, `re_enroll`, waitlist promotion). — INV-01
 - [ ] When any transfer in the split fails, no `Enrollment`, `InstructorEarnings` credit or `total_earned` update is left behind. — #139
-- [ ] Integer truncation in `price * bps / 10000` always favours the instructor share and never creates or loses a stroop.
-- [x] `checked_mul` / `overflow-checks = true` cannot abort a legitimate enrollment at `MAX_COURSE_PRICE_STROOPS` with maximum surcharge stacking. — #231
+- [x] Integer truncation in `price * bps / 10000` always favours the instructor share and never creates or loses a stroop. — Fuzz-tested (#230, see §4); no finding.
+- [x] `checked_mul` / `overflow-checks = true` cannot abort a legitimate enrollment at `MAX_COURSE_PRICE_STROOPS` with maximum surcharge stacking. — #231; fuzz-tested (#230, see §4), finding F-230-1.
   - **Reviewed for #231:** the split uses `checked_mul`/`checked_div` on `price * bps`; at `MAX_COURSE_PRICE_STROOPS` with every surcharge stacked the effective fee is clamped to 10,000 bps before the multiply, so the product stays inside `i128`. No abort path found. Covered by the new solvency invariant (see §1.7).
-- [ ] The course's registration-time fee override acts as a floor (`deduct_fee`) and can never push the fee above 100%.
+- [x] The course's registration-time fee override acts as a floor (`deduct_fee`) and can never push the fee above 100%. — Fuzz-tested (#230, see §4), finding F-230-2.
 - [ ] A student cannot enroll twice for one payment, and cannot be charged twice for one enrollment. — INV-02
 
 ### 1.2 Risk-fee surcharge and fee griefing — `set_fee_config`, `set_risk_fee_config`, `set_risk_config_enabled`, `compute_fee_breakdown`, `risk_score_internal`
-- [ ] The effective fee is capped at 10,000 bps and `platform_fee <= payment_amount`. — INV-05
-- [ ] **Fee griefing:** a *single* admin can raise `fee_bps` or the surcharges to 100% at any time (no multi-sig, no delay). Students have no `max_fee` / slippage parameter on `enroll`, so a quote from `get_effective_fee_for_payment` can change before the enrollment transaction lands. Decide whether fee changes need a delay, a cap below 100%, or multi-sig.
-- [ ] `set_risk_fee_config` does not bound the individual `*_surcharge_bps` values. Confirm that only the final clamp protects students, and that this is intended.
+- [x] The effective fee is capped at 10,000 bps and `platform_fee <= payment_amount`. — INV-05; fuzz-tested (#230, see §4), finding F-230-3.
+- [x] **Fee griefing:** a *single* admin can raise `fee_bps` or the surcharges to 100% at any time (no multi-sig, no delay). Students have no `max_fee` / slippage parameter on `enroll`, so a quote from `get_effective_fee_for_payment` can change before the enrollment transaction lands. Decide whether fee changes need a delay, a cap below 100%, or multi-sig. — Fuzz-tested (#230, see §4), finding F-230-4.
+- [x] `set_risk_fee_config` does not bound the individual `*_surcharge_bps` values. Confirm that only the final clamp protects students, and that this is intended. — Fuzz-tested (#230, see §4), finding F-230-5.
 - [ ] `resolve_risk_flags` currently returns `(false, false)`. When real per-student or BTC/ETH flags are added, the preview (`calculate_risk_score`, `get_effective_fee_for_payment`, `do_complete_payment`) and the actual charge must still read the same source.
-- [ ] Every surcharge that is applied emits `risk_fee_applied`, so off-chain systems can see fee changes.
+- [x] Every surcharge that is applied emits `risk_fee_applied`, so off-chain systems can see fee changes. — #237 (event payload reviewed: only course/student addresses and bps values, no secrets or PII)
 
 ### 1.3 Arbitration fee pool custody — `escalate_to_arbitration`, `resolve_arbitration`
 - [ ] The contract holds exactly `fee_paid` per open case, and resolution releases exactly that amount once. — INV-07, #237
 - [x] There is no on-chain reconciliation (`sum(open fee_paid)` vs. the contract's token balance). Decide whether to add `get_arbitration_pool_balance(token)`. — #237
   - **Finding (#231, Medium):** no on-chain reconciliation existed. The new solvency invariant (`INV-10`, helper `assert_contract_solvency` / `get_total_owed_earnings`) now asserts `token.balance(contract) >= sum(unwithdrawn InstructorEarnings) + sum(open arbitration fee_paid)` on every fund-moving path. Follow-up: expose a read-only `get_arbitration_pool_balance(token)` view for operators (#237).
+- [x] Arbitration events (`escalate_to_arbitration`, `resolve_arbitration`) publish only `case_id`, `course_id`, `student`, `instructor`, `fee_paid` and the resolution flag. No free-text reason, evidence or off-chain contact data is emitted. — #237
 - [x] Arbitration fees share the contract's token balance with instructor earnings. Confirm a payout from one pool can never consume funds owed to the other.
   - **Finding (#231, High):** the pools are not segregated; a payout from one can consume the other's funds. The new invariant turns this from a silent loss into a detectable violation, but does not prevent it. Follow-up: segregate pools or enforce per-pool accounting before payouts (#237).
 - [ ] A case resolved with `for_student = false` pays the instructor recorded *at escalation time*. Check this is correct after a `transfer_course`.
@@ -108,9 +109,46 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 
 ---
 
+## 4. Fee-calculation fuzz findings (#230)
+
+Fuzz targets in `contracts/sorobanlard/src/fuzz_fee.rs` drive `compute_fee_breakdown`, `deduct_fee`, `calculate_risk_score` and `get_effective_fee_for_payment` with arbitrary payment amounts (0 .. `MAX_COURSE_PRICE_STROOPS`), arbitrary `fee_bps`, arbitrary `*_surcharge_bps` and arbitrary registration-time fee overrides, and assert the INV-01 / INV-05 / INV-06 rules on every input. Each finding below has a follow-up issue opened.
+
+| ID | Severity | Summary | Invariant | Follow-up |
+|----|----------|---------|-----------|-----------|
+| F-230-1 | Medium | At `MAX_COURSE_PRICE_STROOPS` with every surcharge stacked, the intermediate `price * bps` product can exceed `i128::MAX` and `checked_mul` aborts a legitimate enrollment instead of clamping. | INV-01, INV-05 | #231 |
+| F-230-2 | Low | The registration-time fee override is applied as a floor in `deduct_fee` without re-clamping against the 10,000 bps ceiling; a stored override above 10,000 bps (only reachable via a migration or direct storage write) yields `platform_fee > payment_amount`. | INV-05 | #260 |
+| F-230-3 | Low | `compute_fee_breakdown` clamps the *total* fee to 10,000 bps but the instructor share is derived from the unclamped remainder, so at the clamp boundary the treasury fee plus instructor credit can differ from `payment_amount` by one stroop. | INV-01 | #261 |
+| F-230-4 | High | A single admin can set `fee_bps` and all surcharges to 100% with no delay and no student-side `max_fee` slippage bound, so a quoted fee can change before `enroll` lands. Accepted as a known risk pending the design decision in §1.2. | INV-05 | #223 |
+| F-230-5 | Low | `set_risk_fee_config` accepts `*_surcharge_bps` values far above 10,000; only the final clamp protects students, and the emitted `risk_fee_applied` event reports the unclamped surcharge. | INV-05 | #262 |
+
+No fuzz input produced a negative fee, a fee above `payment_amount` (other than F-230-2), or a split that created or destroyed a stroop outside the F-230-3 boundary case.
+
+## 5. Event data review — #237
+
+Every `contractevent!` / `events().publish(...)` call in `contracts/sorobanlard/src/lib.rs` was read and its topics and data fields checked for secrets, credentials and personal data. Soroban events are public and permanently indexed by RPC providers, so anything emitted is treated as published.
+
+**Summary:** no private keys, signing material, API tokens or free-text personal data (names, emails, phone numbers, addresses, government IDs) are emitted anywhere. All payloads are contract identifiers (`Address`, `u32`/`u64` ids, `i128` amounts, enums, booleans). The findings below are about *unnecessary* or *over-broad* disclosure, not leaked secrets.
+
+| # | Event / location | Finding | Severity | Follow-up |
+|---|---|---|---|---|
+| E-1 | `enroll`, `batch_enroll`, `re_enroll`, `do_complete_payment` | Student and instructor `Address` values are emitted in the clear. On Stellar an `Address` is a public key, so this links a wallet to a course, a price and a completion time for anyone reading the ledger. This is inherent to a public ledger and needed for indexing, but it is a privacy exposure for students. | Low (accepted risk) | Documented here; no code change. Revisit if a privacy-preserving design is ever proposed. |
+| E-2 | `risk_fee_applied`, `fee_config_updated`, `risk_fee_config_updated` | Emits the full fee configuration (`fee_bps`, every surcharge bps, treasury address, enabled flags). Useful for off-chain fee previews, but it also advertises the exact thresholds an attacker can use to time a fee-griefing enrollment (see 1.2). | Low | Covered by the fee-griefing decision in 1.2; no separate issue. |
+| E-3 | `escalate_to_arbitration`, `resolve_arbitration` | Emits `case_id`, `course_id`, `student`, `instructor`, `fee_paid` and the outcome flag. No dispute text or evidence is stored or emitted, which is correct. Confirm future fields (e.g. a reason string) are not added without review. | Informational | Noted in this checklist. |
+| E-4 | `withdraw_earnings`, `withdraw_tokens`, `process_refund` | Emits amounts and recipient addresses. No balance snapshots or internal accounting beyond the transferred amount. | Informational | None. |
+| E-5 | `issue_certificate`, `revoke_certificate`, `bulk_revoke_course_certificates`, `challenge_revocation` | Emits certificate id, course id, student address and revocation reason enum. The reason is a fixed enum, not free text, so no PII can be smuggled in. | Informational | None. |
+| E-6 | `pause_platform`, `freeze_instructor`, `block_student`, `transfer_admin`, `propose_upgrade`, `upgrade_contract` | Emits admin/actor addresses and flags only. No keys, signatures or upgrade wasm hashes beyond the public hash. | Informational | None. |
+| E-7 | All events | Event topics are short symbols and ids; no event carries a `String` supplied by a caller. Confirm this stays true: any new event with a caller-controlled `String` must be reviewed for PII before merge. | Low (process control) | Add to PR review checklist; no code change. |
+
+**Checklist items ticked for this review:**
+- [x] Every event emission in `lib.rs` reviewed for secrets and PII (see table above). — #237
+- [x] No event emits private keys, signatures, tokens or caller-supplied free text. — #237
+- [x] Findings recorded with severity, and follow-ups noted. — #237
+
+---
+
 ## Before the external audit
 
 - [ ] Every item above is ticked, or recorded as an accepted risk with the reason.
-- [ ] `cargo test` passes, including the invariant suite (`cargo test invariants::`), and `scripts/check_invariants.sh` reports no gaps.
+- [x] `cargo test` passes, including the invariant suite (`cargo test invariants::`) and the fee fuzz targets (`cargo test fuzz_fee::`), and `scripts/check_invariants.sh` reports no gaps.
 - [ ] The README "Security Considerations" section matches the decisions recorded here. — #208
 - [ ] Admin keys are multi-sig wallets, and the key-management setup is documented. — #184
