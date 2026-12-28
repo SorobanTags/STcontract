@@ -16463,4 +16463,3 @@ fn regression_operation_budgets() {
         assert_eq!(count, size);
     }
 }
-}
