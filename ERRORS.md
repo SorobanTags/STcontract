@@ -27,8 +27,9 @@ and update the backend mapping in the same PR.
 | `admin cannot join waitlist` | Admin accounts cannot join course waitlists. | `403` `FORBIDDEN` |
 | `instructor cannot enroll in own course` | An instructor cannot enroll in a course they own. | `409` `FORBIDDEN` |
 | `instructor cannot join waitlist for own course` | An instructor cannot join the waitlist for their own course. | `409` `FORBIDDEN` |
-| Course not found / `course not found` | The requested course does not exist. | `404` `COURSE_NOT_FOUND` |
-| `course is not active` / `course is not available for enrollment` | This course is not currently open for enrollment. | `409` `COURSE_NOT_ACTIVE` |
+| Course not found / `course not found` / unknown course id | The requested course does not exist. | `404` `COURSE_NOT_FOUND` |
+| `course not found` (raised by `get_enrollment_count_by_course` for an unknown course id) | The requested course does not exist, so no enrollment count can be reported. The query is read-only: it requires no authorization and emits no events. | `404` `COURSE_NOT_FOUND` |
+| `course is not active` / `course is not available for enrollment` / Course not active (pending, paused, or archived) | This course is not currently open for enrollment. | `409` `COURSE_NOT_ACTIVE` |
 | `course is not paused` | The course must be paused before this operation can proceed. | `409` `COURSE_NOT_PAUSED` |
 | `course is not pending approval` | The course is not in the pending state required for this action. | `409` `COURSE_NOT_PENDING` |
 | `course must be paused before archiving` | Archive the course only after it has been paused. | `409` `COURSE_NOT_PAUSED` |
@@ -105,6 +106,10 @@ and update the backend mapping in the same PR.
 | `refund request pending for this dispute` | A refund request is already open; resolve it before escalating to arbitration. | `409` `REFUND_PENDING` |
 | Insufficient instructor earnings for refund / `insufficient instructor earnings for refund` | The refund cannot be processed because instructor funds are unavailable. | `409` `REFUND_UNAVAILABLE` |
 | `insufficient earnings balance` | The instructor does not have enough credited earnings to cover this withdrawal. | `409` `INSUFFICIENT_EARNINGS` |
+| `batch withdrawal requires at least one token` | A batch withdrawal must include at least one token and amount. | `400` `EMPTY_BATCH_WITHDRAWAL` |
+| `duplicate token in batch withdrawal` | The same token was listed more than once in the batch withdrawal; list each token only once. | `400` `DUPLICATE_BATCH_TOKEN` |
+| `batch withdrawal amount must be positive` | Every amount in a batch withdrawal must be greater than zero. | `400` `INVALID_WITHDRAWAL_AMOUNT` |
+| `insufficient instructor earnings for batch withdrawal` | The batch withdrawal cannot be processed because instructor funds are unavailable for one or more of the requested tokens. No token is transferred. | `409` `REFUND_UNAVAILABLE` |
 | `arbitration case already open for this dispute` | An arbitration case is already open for this course and student. | `409` `ARBITRATION_ALREADY_OPEN` |
 | `arbitration case is not open` / `arbitration case has timed out; use claim_arbitration_timeout` | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Arbitration already resolved / not open / `arbitration case not found` | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
@@ -152,6 +157,19 @@ previously approved token remains approved and the rejected token is never
 added. Callers should treat these failures as `400 INVALID_TOKEN` and surface
 the end-user meaning from the table.
 
+## Batch withdrawal
+
+Instructors can withdraw earnings across several tokens in a single call via
+`batch_withdraw` (see `contracts/sorobanlard/src/lib.rs`). The batch is
+validated up front and applied atomically: if any entry is invalid (empty
+batch, duplicate token, non-positive amount) or any token has insufficient
+earnings, the whole call fails and no token is transferred.
+
+On success the contract emits a single `batch_withdrawn` event whose data
+contains the instructor address and the list of `(token, amount)` pairs that
+were withdrawn, in the order they were supplied. The per-token `withdrawn`
+event is not emitted for batch withdrawals.
+
 ## Backend mapping convention
 
 The NestJS API wraps every contract invocation. When the simulated transaction
@@ -167,3 +185,5 @@ mapping in sync.
 - [ ] If this PR changes an API error `code` or status, update the table above.
 - [ ] If this PR changes approved-token validation, update the
       "Approved-token validation" section and its regression tests.
+- [ ] If this PR adds or changes a batch withdrawal condition or event, update
+      the "Batch withdrawal" section and its regression tests.
