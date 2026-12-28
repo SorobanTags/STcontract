@@ -1,6 +1,6 @@
 # SorobanLard Contract — Makefile
 #
-# Deployment runbook: after running `make deploy-testnet`, record the resulting
+# Deployment runbook: after running `make setup-testnet`, record the resulting
 # contract ID, deployed Wasm hash, and deployment date in DEPLOYMENTS.md at the
 # repository root. Keep DEPLOYMENTS.md in sync with every deployment.
 
@@ -17,6 +17,9 @@
 #                    `stellar contract deploy --source`. This is a named identity
 #                    configured in stellar-cli (e.g. via `stellar keys generate`)
 #                    or a secret key, not a filesystem path.
+#   ADMIN_ADDRESS    (required for setup-testnet) — address authorized by init.
+#   SECONDARY_ADMIN_ADDRESS (required for setup-testnet) — distinct admin address.
+#   TREASURY_ADDRESS (required for setup-testnet) — distinct treasury address.
 #   NETWORK          (optional) — overrides the target network for deploy-testnet.
 #                    Defaults to `testnet` below.
 #   CONTRACT_NAME    (optional) — overrides the contract/wasm base name.
@@ -29,8 +32,12 @@ NETWORK       = testnet
 CONTRACT_NAME = sorobanlard
 WASM_PATH     = target/wasm32v1-none/release/$(CONTRACT_NAME).wasm
 WASM_OPT      = target/wasm32v1-none/release/$(CONTRACT_NAME).optimized.wasm
+DEFAULT_FEE_PCT ?= 20
+MAX_COURSES_PER_INSTRUCTOR ?= 50
+REFUND_WINDOW_LEDGERS ?= 17280
+REVOCATION_CHALLENGE_PERIOD ?= 17280
 
-.PHONY: test build optimize deploy-testnet clean fmt check check-api verify-revoked fuzz
+.PHONY: test build optimize deploy-testnet setup-testnet clean fmt check check-api verify-revoked fuzz
 
 # Run the contract's Rust test suite via `cargo test`.
 test:
@@ -58,6 +65,33 @@ deploy-testnet: optimize
 		--source $(STELLAR_ACCOUNT) \
 		--network $(NETWORK)
 	@echo "Deployed. Remember to record the contract ID, Wasm hash, and date in DEPLOYMENTS.md."
+
+# Deploy and initialize a testnet contract with one command.
+setup-testnet: optimize
+	@test -n "$(STELLAR_ACCOUNT)" || (echo "STELLAR_ACCOUNT is required" && exit 1)
+	@test -n "$(ADMIN_ADDRESS)" || (echo "ADMIN_ADDRESS is required" && exit 1)
+	@test -n "$(SECONDARY_ADMIN_ADDRESS)" || (echo "SECONDARY_ADMIN_ADDRESS is required" && exit 1)
+	@test -n "$(TREASURY_ADDRESS)" || (echo "TREASURY_ADDRESS is required" && exit 1)
+	@set -eu; \
+	contract_id="$$(stellar contract deploy \
+		--wasm $(WASM_OPT) \
+		--source $(STELLAR_ACCOUNT) \
+		--network $(NETWORK))"; \
+	test -n "$$contract_id"; \
+	echo "Deployed contract: $$contract_id"; \
+	stellar contract invoke \
+		--id "$$contract_id" \
+		--source $(STELLAR_ACCOUNT) \
+		--network $(NETWORK) \
+		-- init \
+		--admin $(ADMIN_ADDRESS) \
+		--secondary_admin $(SECONDARY_ADMIN_ADDRESS) \
+		--treasury $(TREASURY_ADDRESS) \
+		--default_fee_pct $(DEFAULT_FEE_PCT) \
+		--max_courses_per_instructor $(MAX_COURSES_PER_INSTRUCTOR) \
+		--refund_window_ledgers $(REFUND_WINDOW_LEDGERS) \
+		--revocation_challenge_period $(REVOCATION_CHALLENGE_PERIOD); \
+	echo "Initialized contract: $$contract_id"
 
 # Verify a certificate after it has been revoked.
 #

@@ -12,3 +12,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Count invariant tests vs. documented invariants
         run: ./scripts/check_invariants.sh
+      - name: Run invariant test suite
+        run: cargo test invariants::
