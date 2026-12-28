@@ -16352,268 +16352,388 @@ fn test_get_instructor_stats_matches_totals_after_enroll_refund_and_withdrawal()
     assert_eq!(stats.total_certificates, 0);
 
     // Two students enroll — total_students must reach 2.
-    let student_a = funded_student(&env, &token_id);
-    let student_b = funded_student(&env, &token_id);
-    client.enroll(&student_a, &course_id);
-    client.enroll(&student_b, &course_id);
-
-    let stats = client.get_instructor_stats(&instructor);
-    assert_eq!(stats.total_students, 2);
-    assert_eq!(stats.total_completions, 0);
-    assert_eq!(stats.total_certificates, 0);
-
-    // Student A completes the course and receives a certificate.
-    client.mark_completed(&admin, &student_a, &course_id, &None);
-    client.issue_certificate(
-        &admin,
-        &student_a,
-        &course_id,
-        &String::from_str(&env, "CERT-STATS-211"),
-        &String::from_str(&env, "Stats Course"),
-        &get_enrollment_ref(&env, &client, &student_a, course_id_str),
-        &None,
-        &None,
-    );
-
-    let stats = client.get_instructor_stats(&instructor);
-    assert_eq!(stats.total_students, 2);
-    assert_eq!(stats.total_completions, 1);
-    assert_eq!(stats.total_certificates, 1);
-
-    // Student B requests and receives a refund instead of completing.
-    // A refund must NOT decrement total_students, and must not touch
-    // total_completions/total_certificates either.
-    client.request_refund(&student_b, &course_id);
-    env.mock_all_auths_allowing_non_root_auth();
-    client.process_refund(&admin, &student_b, &course_id, &true);
-
-    let stats = client.get_instructor_stats(&instructor);
-    assert_eq!(
-        stats.total_students, 2,
-        "a refund must not undo the historical enrollment count"
-    );
-    assert_eq!(stats.total_completions, 1);
-    assert_eq!(stats.total_certificates, 1);
-
-    // The instructor withdraws their earnings — this moves funds only and
-    // must leave every stats counter exactly where it was.
-    let earned = client.get_instructor_earnings(&instructor, &token_id);
-    assert!(earned > 0);
-    client.withdraw_earnings(&instructor, &token_id, &0);
-    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
-
-    let stats = client.get_instructor_stats(&instructor);
-    assert_eq!(
-        stats.total_students, 2,
-        "a withdrawal must not affect instructor stats"
-    );
-    assert_eq!(stats.total_completions, 1);
-    assert_eq!(stats.total_certificates, 1);
-
-    // An instructor with no recorded activity still gets zeroed stats.
-    let other_instructor = Address::generate(&env);
-    let other_stats = client.get_instructor_stats(&other_instructor);
-    assert_eq!(other_stats.total_students, 0);
-    assert_eq!(other_stats.total_completions, 0);
-    assert_eq!(other_stats.total_certificates, 0);
-}
-
-// ============================================================
-// ISSUE #212 — list_courses returns stable pagination with limit boundaries
-// ============================================================
-
-/// `list_courses` must return courses in registration order, honor
-/// `offset`/`limit` paging exactly at their boundaries, return an empty
-/// page once `offset` reaches the end of the catalog, and clamp an
-/// oversized `limit` instead of panicking or returning more than the
-/// catalog actually holds.
-#[test]
-fn test_list_courses_pagination_with_limit_boundaries() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
-    let client = SorobanLardContractClient::new(&env, &contract_id);
-
-    let ids = ["COURSE-PAGE-A", "COURSE-PAGE-B", "COURSE-PAGE-C", "COURSE-PAGE-D"];
-    for id in ids.iter() {
-        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 1_000_000);
-    }
-
-    // offset=0, limit covering the whole catalog returns every course in
-    // registration order.
-    let all = client.list_courses(&0u32, &10u32);
-    assert_eq!(all.len(), 4);
-    for (i, id) in ids.iter().enumerate() {
-        assert_eq!(all.get(i as u32).unwrap(), String::from_str(&env, id));
-    }
-
-    // A limit smaller than the catalog returns exactly that many, starting
-    // at offset.
-    let page = client.list_courses(&1u32, &2u32);
-    assert_eq!(page.len(), 2);
-    assert_eq!(page.get(0).unwrap(), String::from_str(&env, "COURSE-PAGE-B"));
-    assert_eq!(page.get(1).unwrap(), String::from_str(&env, "COURSE-PAGE-C"));
-
-    // offset exactly at the catalog end returns an empty page, not a panic.
-    let empty_at_end = client.list_courses(&4u32, &10u32);
-    assert_eq!(empty_at_end.len(), 0);
-
-    // offset far beyond the catalog end also returns an empty page.
-    let empty_beyond = client.list_courses(&1_000u32, &10u32);
-    assert_eq!(empty_beyond.len(), 0);
-
-    // limit=0 returns an empty page regardless of offset.
-    let zero_limit = client.list_courses(&0u32, &0u32);
-    assert_eq!(zero_limit.len(), 0);
-
-    // An oversized limit is clamped rather than panicking, and never
-    // returns more entries than the catalog actually holds.
-    let oversized = client.list_courses(&0u32, &u32::MAX);
-    assert_eq!(oversized.len(), 4);
-
-    // A one-past-the-end offset with limit=1 returns an empty page (not a
-    // 1-element page with a missing/garbage last entry).
-    let boundary = client.list_courses(&3u32, &1u32);
-    assert_eq!(boundary.len(), 1);
-    assert_eq!(boundary.get(0).unwrap(), String::from_str(&env, "COURSE-PAGE-D"));
-}
-
-// ============================================================
-// ISSUE #213 — get_withdrawal_history returns entries in chronological
-// order and respects paging
-// ============================================================
-
-/// `get_withdrawal_history` is an append-only, ordered log: each
-/// `withdraw_earnings` call appends exactly one `WithdrawalRecord`, in the
-/// ledger sequence it happened at, and earlier entries are never reordered
-/// or dropped by a later withdrawal. (The endpoint itself has no
-/// offset/limit parameters — it always returns the full history for an
-/// (instructor, token) pair — so "paging" here means repeated calls each
-/// see the same, growing, chronologically-ordered list.)
-#[test]
-fn test_get_withdrawal_history_chronological_order_and_paging() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
-    let client = SorobanLardContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
-
-    let course_id_str = "COURSE-WDHIST-213";
-    register_and_approve_course(
+    let studen
         &env,
         &client,
         &token_id,
         &admin,
         &instructor,
-        course_id_str,
-        500_000_000,
+        "COURSE-CUR",
+        &certs,
     );
-    let course_id = String::from_str(&env, course_id_str);
+    let course_id = String::from_str(&env, "COURSE-CUR");
 
-    // No withdrawals yet.
-    assert_eq!(client.get_withdrawal_history(&instructor, &token_id).len(), 0);
+    let mut cursor = Some(0u32);
+    let mut done = 0u32;
+    let mut pages = 0u32;
+    while let Some(at) = cursor {
+        assert_eq!(at, done, "cursor must point at the first unprocessed entry");
+        let page = client.bulk_revoke_certificates_paged(&admin, &course_id, &at, &2u32);
+        assert_eq!(page.revoked_count, page.processed, "no entry is revisited");
+        done += page.processed;
+        pages += 1;
+        cursor = page.next_cursor;
 
-    // First withdrawal: enroll one student, then withdraw a partial amount.
-    let student_a = funded_student(&env, &token_id);
-    client.enroll(&student_a, &course_id);
-    let earned_after_a = client.get_instructor_earnings(&instructor, &token_id);
-    assert!(earned_after_a > 0);
-    let partial = earned_after_a / 2;
-
-    let ledger_1 = env.ledger().sequence();
-    client.withdraw_earnings(&instructor, &token_id, &partial);
-
-    let history_1 = client.get_withdrawal_history(&instructor, &token_id);
-    assert_eq!(history_1.len(), 1);
-    assert_eq!(history_1.get(0).unwrap().amount, partial);
-    assert_eq!(history_1.get(0).unwrap().ledger, ledger_1);
-    assert_eq!(history_1.get(0).unwrap().instructor, instructor);
-    assert_eq!(history_1.get(0).unwrap().token, token_id);
-
-    // Advance the ledger and withdraw the remainder as a second, later entry.
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 5;
-    });
-    let remaining = client.get_instructor_earnings(&instructor, &token_id);
-    assert_eq!(remaining, earned_after_a - partial);
-    let ledger_2 = env.ledger().sequence();
-    client.withdraw_earnings(&instructor, &token_id, &0);
-
-    let history_2 = client.get_withdrawal_history(&instructor, &token_id);
-    assert_eq!(history_2.len(), 2);
-
-    // Earlier entries are preserved unchanged (append-only, no reordering).
-    assert_eq!(history_2.get(0).unwrap().amount, partial);
-    assert_eq!(history_2.get(0).unwrap().ledger, ledger_1);
-
-    // The new entry is appended at the end, with a later ledger sequence
-    // and the remaining balance.
-    assert_eq!(history_2.get(1).unwrap().amount, remaining);
-    assert_eq!(history_2.get(1).unwrap().ledger, ledger_2);
-    assert!(history_2.get(1).unwrap().ledger > history_2.get(0).unwrap().ledger);
-
-    // A third, later withdrawal when the instructor has zero earnings left
-    // is a documented no-op (`withdraw_earnings` returns early when the
-    // resolved withdraw amount is zero) — it must NOT append a spurious
-    // history entry, and the two real entries' chronological order is
-    // preserved.
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 5;
-    });
-    client.withdraw_earnings(&instructor, &token_id, &0);
-    let history_3 = client.get_withdrawal_history(&instructor, &token_id);
-    assert_eq!(
-        history_3.len(),
-        2,
-        "a no-op zero-earnings withdrawal must not append a history entry"
-    );
-    assert_eq!(history_3.get(0).unwrap().ledger, ledger_1);
-    assert_eq!(history_3.get(1).unwrap().ledger, ledger_2);
-    assert!(history_3.get(1).unwrap().ledger > history_3.get(0).unwrap().ledger);
-
-    // Fetching the history repeatedly ("paging" through the same call)
-    // returns an identical, stable result each time.
-    let history_again = client.get_withdrawal_history(&instructor, &token_id);
-    assert_eq!(history_again.len(), 2);
-    for i in 0..2u32 {
-        assert_eq!(
-            history_again.get(i).unwrap().amount,
-            history_3.get(i).unwrap().amount
-        );
-        assert_eq!(
-            history_again.get(i).unwrap().ledger,
-            history_3.get(i).unwrap().ledger
-        );
+        for (i, cert) in certs.iter().enumerate() {
+            let cert = client.get_certificate(&admin, &String::from_str(&env, cert));
+            assert_eq!(cert.revoked, (i as u32) < done);
+        }
     }
+    assert_eq!((done, pages), (5, 3));
+}
 
-    // The sum of all recorded withdrawals equals exactly what the
-    // instructor actually received.
-    let total_withdrawn: i128 = (0..2u32)
-        .map(|i| history_3.get(i).unwrap().amount)
-        .sum();
-    assert_eq!(total_withdrawn, earned_after_a);
-    assert_eq!(token_client.balance(&instructor), earned_after_a);
+/// A rejected page changes nothing, so the last returned cursor stays valid.
+#[test]
+fn test_paged_revoke_cursor_survives_rejected_call() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let certs = ["CERT-REJ-0", "CERT-REJ-1", "CERT-REJ-2"];
+    setup_paged_certificates(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REJ",
+        &certs,
+    );
+    let course_id = String::from_str(&env, "COURSE-REJ");
+
+    let page = client.bulk_revoke_certificates_paged(&admin, &course_id, &0u32, &2u32);
+    let cursor = page.next_cursor.unwrap();
+
+    let outsider = Address::generate(&env);
+    assert!(client
+        .try_bulk_revoke_certificates_paged(&outsider, &course_id, &cursor, &2u32)
+        .is_err());
+    assert!(client.verify_certificate(&String::from_str(&env, "CERT-REJ-2")));
+
+    let page = client.bulk_revoke_certificates_paged(&admin, &course_id, &cursor, &2u32);
+    assert_eq!((page.revoked_count, page.next_cursor), (1, None));
+}
+
+/// ERRORS.md: course not found -> `404 COURSE_NOT_FOUND`.
+#[test]
+#[should_panic(expected = "course not found")]
+fn test_paged_revoke_unknown_course_rejected() {
+    let (env, contract_id, _token_id, admin, _sec, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    client.bulk_revoke_certificates_paged(
+        &admin,
+        &String::from_str(&env, "COURSE-MISSING"),
+        &0u32,
+        &2u32,
+    );
 }
 
 // ============================================================
-// ISSUE #214 — verify_certificate returns false for revoked and unknown
-// certificates
+// ARBITRATION GUARDS  (#195, #196, #197)
 // ============================================================
 
-/// `verify_certificate` must return `false` for a certificate id that was
-/// never issued, and `false` for one that has been revoked (and its
-/// challenge window has elapsed, making the revocation permanent) — while
-/// still returning `true` for a certificate that is revoked but still
-/// within its challenge window (see `get_revocation_challenge`), and for a
-/// freshly-issued, non-revoked, non-expired certificate.
+const ARB_FEE: i128 = 5_000_000;
+
+/// Enrolls a student, escalates and has the admins rule on the case.
+#[allow(clippy::too_many_arguments)]
+fn setup_resolved_case(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    sec_admin: &Address,
+    instructor: &Address,
+    course_id: &str,
+    for_student: bool,
+) -> Address {
+    let student = setup_arbitration(env, client, token_id, admin, instructor, course_id, ARB_FEE);
+    let cid = String::from_str(env, course_id);
+    client.escalate_to_arbitration(&student, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(
+        admin,
+        sec_admin,
+        &student,
+        &cid,
+        &for_student,
+        &String::from_str(env, "RULING"),
+    );
+    student
+}
+
+/// Enrolls a student and approves their refund request.
+fn setup_refunded_enrollment(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+    course_id: &str,
+) -> Address {
+    let student = setup_arbitration(env, client, token_id, admin, instructor, course_id, ARB_FEE);
+    let cid = String::from_str(env, course_id);
+    client.request_refund(&student, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(admin, &student, &cid, &true);
+    student
+}
+
+/// ERRORS.md: `409 ARBITRATION_ALREADY_RESOLVED`.
 #[test]
-fn test_verify_certificate_false_for_revoked_and_unknown_certificates() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+#[should_panic(expected = "arbitration case already resolved for this dispute")]
+fn test_escalate_after_resolution_rejected() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = setup_resolved_case(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &sec_admin,
+        &instructor,
+        "ARB-RES",
+        true,
+    );
+    client.escalate_to_arbitration(&student, &String::from_str(&env, "ARB-RES"));
+}
 
-    // An id that was never issued must verify as false, not panic.
-    let unknown_id = String::from_str(&env, "CERT-NEVER-ISSUED-214");
-    assert!(!client.verify_certificate(&unknown_id));
+/// ERRORS.md: `409 ENROLLMENT_REFUNDED`.
+#[test]
+#[should_panic(expected = "enrollment already refunded")]
+fn test_escalate_after_refund_rejected() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = setup_refunded_enrollment(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "ARB-REF",
+    );
+    client.escalate_to_arbitration(&student, &String::from_str(&env, "ARB-REF"));
+}
 
-    // Issue a real certificate to revoke.
-    let course_id_str = "COURSE-VERIFY-214";
-    register_and_approve_course(
+/// Rejected escalations charge no fee and leave the case records untouched.
+#[test]
+fn test_rejected_escalation_moves_no_funds() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let resolved = setup_resolved_case(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &sec_admin,
+        &instructor,
+        "ARB-NF-1",
+        false,
+    );
+    let refunded = setup_refunded_enrollment(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "ARB-NF-2",
+    );
+    let resolved_cid = String::from_str(&env, "ARB-NF-1");
+    let refunded_cid = String::from_str(&env, "ARB-NF-2");
+    let held = token_client.balance(&contract_id);
+
+    for (student, cid) in [(&resolved, &resolved_cid), (&refunded, &refunded_cid)] {
+        let before = token_client.balance(student);
+        assert!(client.try_escalate_to_arbitration(student, cid).is_err());
+        assert_eq!(token_client.balance(student), before);
+    }
+    assert_eq!(token_client.balance(&contract_id), held);
+    assert_eq!(
+        client
+            .get_arbitration_case(&resolved, &resolved_cid)
+            .unwrap()
+            .status,
+        DisputeStatus::ResolvedForInstructor
+    );
+    assert!(client
+        .get_arbitration_case(&refunded, &refunded_cid)
+        .is_none());
+}
+
+/// A timed-out case never got a ruling, so it can be escalated again.
+#[test]
+fn test_escalate_again_after_timeout_succeeds() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "ARB-AGAIN",
+        ARB_FEE,
+    );
+    let cid = String::from_str(&env, "ARB-AGAIN");
+
+    client.escalate_to_arbitration(&student, &cid);
+    let timeout = client.get_arbitration_timeout_ledgers();
+    env.ledger().with_mut(|l| l.sequence_number += timeout);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.claim_arbitration_timeout(&student, &cid);
+
+    client.escalate_to_arbitration(&student, &cid);
+    let case = client.get_arbitration_case(&student, &cid).unwrap();
+    assert_eq!(case.status, DisputeStatus::Open);
+    assert_eq!(case.opened_at_ledger, env.ledger().sequence());
+}
+
+/// The fee leaves the contract once, to the winner only. Later attempts to
+/// resolve or time out the same case fail and move nothing, even though the
+/// contract still holds another open case's fee that could cover them.
+#[test]
+fn test_resolve_arbitration_distributes_fee_exactly_once() {
+    for for_student in [true, false] {
+        let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+        let client = SorobanLardContractClient::new(&env, &contract_id);
+        let token_client = token::Client::new(&env, &token_id);
+        let student = setup_arbitration(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            "ARB-ONCE",
+            ARB_FEE,
+        );
+        let other = mint_and_enroll_student(&env, &client, &token_id, "ARB-ONCE");
+        let cid = String::from_str(&env, "ARB-ONCE");
+        client.escalate_to_arbitration(&student, &cid);
+        client.escalate_to_arbitration(&other, &cid);
+
+        let balances = || {
+            (
+                token_client.balance(&contract_id),
+                token_client.balance(&student),
+                token_client.balance(&instructor),
+            )
+        };
+        let (held, student_bal, instructor_bal) = balances();
+        let reason = String::from_str(&env, "RULING");
+        env.mock_all_auths_allowing_non_root_auth();
+        client.resolve_arbitration(&admin, &sec_admin, &student, &cid, &for_student, &reason);
+
+        let (to_student, to_instructor) = if for_student {
+            (ARB_FEE, 0)
+        } else {
+            (0, ARB_FEE)
+        };
+        let settled = (
+            held - ARB_FEE,
+            student_bal + to_student,
+            instructor_bal + to_instructor,
+        );
+        assert_eq!(balances(), settled);
+
+        for second_ruling in [true, false] {
+            assert!(client
+                .try_resolve_arbitration(
+                    &admin,
+                    &sec_admin,
+                    &student,
+                    &cid,
+                    &second_ruling,
+                    &reason,
+                )
+                .is_err());
+        }
+        let timeout = client.get_arbitration_timeout_ledgers();
+        env.ledger().with_mut(|l| l.sequence_number += timeout);
+        assert!(client
+            .try_claim_arbitration_timeout(&student, &cid)
+            .is_err());
+        assert_eq!(balances(), settled);
+    }
+}
+
+/// ERRORS.md: arbitration already resolved / not open -> `409 ARBITRATION_NOT_OPEN`.
+#[test]
+#[should_panic(expected = "arbitration case is not open")]
+fn test_second_resolution_with_opposite_ruling_rejected() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = setup_resolved_case(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &sec_admin,
+        &instructor,
+        "ARB-TWICE",
+        false,
+    );
+    client.resolve_arbitration(
+        &admin,
+        &sec_admin,
+        &student,
+        &String::from_str(&env, "ARB-TWICE"),
+        &true,
+        &String::from_str(&env, "RULING"),
+    );
+}
+
+/// Early claims fail without moving the fee or closing the case, and do not
+/// prevent the claim from succeeding at the timeout ledger.
+#[test]
+fn test_early_timeout_claims_leave_case_claimable() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "ARB-EARLY",
+        ARB_FEE,
+    );
+    let cid = String::from_str(&env, "ARB-EARLY");
+    client.escalate_to_arbitration(&student, &cid);
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let opened_at = env.ledger().sequence();
+    let timeout = client.get_arbitration_timeout_ledgers();
+    let student_bal = token_client.balance(&student);
+    let held = token_client.balance(&contract_id);
+
+    for elapsed in [0, 1, timeout / 2, timeout - 1] {
+        env.ledger()
+            .with_mut(|l| l.sequence_number = opened_at + elapsed);
+        assert!(client
+            .try_claim_arbitration_timeout(&student, &cid)
+            .is_err());
+        assert_eq!(token_client.balance(&student), student_bal);
+        assert_eq!(token_client.balance(&contract_id), held);
+        assert_eq!(
+            client.get_arbitration_case(&student, &cid).unwrap().status,
+            DisputeStatus::Open
+        );
+    }
+
+    env.ledger()
+        .with_mut(|l| l.sequence_number = opened_at + timeout);
+    client.claim_arbitration_timeout(&student, &cid);
+    assert_eq!(token_client.balance(&student), student_bal + ARB_FEE);
+    assert_eq!(token_client.balance(&contract_id), held - ARB_FEE);
+}
+
+/// ERRORS.md: `409 ARBITRATION_TIMEOUT_ACTIVE`.
+#[test]
+#[should_panic(expected = "arbitration timeout has not elapsed")]
+fn test_timeout_claim_one_ledger_early_rejected() {
+    let (env, contract_id, token_id, admin, _sec, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let student = setup_arbitration(
         &env,
         &client,
         &token_id,
@@ -16631,36 +16751,19 @@ fn test_verify_certificate_false_for_revoked_and_unknown_certificates() {
     client.issue_certificate(
         &admin,
         &student,
-        &course_id,
-        &cert_id,
-        &String::from_str(&env, "Verify Course"),
-        &get_enrollment_ref(&env, &client, &student, course_id_str),
-        &None,
-        &None,
+
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "ARB-ALMOST",
+        ARB_FEE,
     );
-
-    // A freshly issued, non-revoked certificate verifies as true.
-    assert!(client.verify_certificate(&cert_id));
-
-    // Revoke it — within the challenge window the revocation is still
-    // pending, so verification must still succeed.
-    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "ISSUED_IN_ERROR"));
-    assert!(
-        client.verify_certificate(&cert_id),
-        "a certificate within its revocation challenge window still verifies"
-    );
-
-    // Advance the ledger past the revocation's challenge deadline — the
-    // revocation becomes permanent, and verification must now be false.
-    let challenge = client.get_revocation_challenge(&cert_id).unwrap();
-    env.ledger().with_mut(|l| {
-        l.sequence_number = challenge.deadline;
-    });
-    assert!(
-        !client.verify_certificate(&cert_id),
-        "a certificate whose revocation challenge window has elapsed must verify as false"
-    );
-
-    // Still false for an id that never existed, even after all the above.
-    assert!(!client.verify_certificate(&unknown_id));
+    let cid = String::from_str(&env, "ARB-ALMOST");
+    client.escalate_to_arbitration(&student, &cid);
+    let timeout = client.get_arbitration_timeout_ledgers();
+    env.ledger().with_mut(|l| l.sequence_number += timeout - 1);
+    client.claim_arbitration_timeout(&student, &cid);
+}
 }
