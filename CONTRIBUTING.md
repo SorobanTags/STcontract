@@ -15,6 +15,45 @@ submitting changes.
 Before opening a pull request, run the relevant validation and report the exact
 command and its result in the pull request description. For example:
 
+## Pre-commit hooks
+
+This repository ships a [pre-commit](https://pre-commit.com/) configuration in
+`.pre-commit-config.yaml` that runs `rustfmt` and `clippy` before each commit,
+matching the backend repository conventions. The hooks run:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --all-targets --all-features -- -D warnings`
+
+### Installing the hooks
+
+Install `pre-commit` (for example with `pipx install pre-commit` or
+`pip install --user pre-commit`), then from the repository root:
+
+```sh
+pre-commit install
+```
+
+The hooks now run automatically on `git commit`. To run them manually against
+all tracked files:
+
+```sh
+pre-commit run --all-files
+```
+
+### Verifying on a clean clone
+
+To confirm the hooks work from a fresh checkout:
+
+```sh
+git clone <your-fork-url> sorobanlard && cd sorobanlard
+pre-commit install
+pre-commit run --all-files
+```
+
+The command should exit successfully with both `cargo fmt` and `cargo clippy`
+reporting `Passed`. CI runs the same checks, so a green local run means the
+formatting and lint gates will pass in CI as well.
+
 ## Contract workspace layout
 
 Use this map to find where each kind of change belongs:
@@ -111,7 +150,22 @@ make build
 
 # Build an optimized wasm artifact
 make optimize
+
+# Deploy and initialize a testnet contract with one command
+STELLAR_ACCOUNT=my-account \
+ADMIN_ADDRESS=<ADMIN_ADDRESS> \
+SECONDARY_ADMIN_ADDRESS=<SECONDARY_ADMIN_ADDRESS> \
+TREASURY_ADDRESS=<TREASURY_ADDRESS> \
+make setup-testnet
 ```
+
+`setup-testnet` deploys the optimized wasm, captures the resulting contract ID,
+and calls `init` with the supplied addresses. `STELLAR_ACCOUNT` must be the
+source identity authorized by `ADMIN_ADDRESS`. The remaining init values
+default to `20` percent fee, 50 courses per instructor, a 17,280-ledger refund
+window, and a 17,280-ledger revocation challenge period. Override them with
+`DEFAULT_FEE_PCT`, `MAX_COURSES_PER_INSTRUCTOR`, `REFUND_WINDOW_LEDGERS`, or
+`REVOCATION_CHALLENGE_PERIOD`.
 
 ## Submitting changes
 
@@ -204,6 +258,8 @@ panic strings; run it locally with the command documented in the workflow.
 ## Pull requests
 
 - Branch from `main` and keep each PR focused.
+- Install the pre-commit hooks (`pre-commit install`) so `cargo fmt` and
+  `cargo clippy` run before every commit.
 - Run `cargo fmt --check` and `cargo test` before opening a PR.
 - Add or update tests for any behaviour change, especially new events, guards,
   and storage keys.
@@ -215,8 +271,10 @@ panic strings; run it locally with the command documented in the workflow.
 
 Every push and pull request runs the CI workflow defined in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which executes
-`cargo test --workspace` and caches the cargo registry and `target`
-directories to keep runs fast.
+`cargo test --workspace`, `cargo fmt --all -- --check`, and
+`cargo clippy --all-targets --all-features -- -D warnings` (the same checks as
+the pre-commit hooks), and caches the cargo registry and `target` directories
+to keep runs fast.
 
 Maintainers should configure branch protection on `main` so the CI check is
 **required for merge**. This is applied in the repository settings (Settings →
@@ -228,6 +286,81 @@ CI runs `python3 scripts/check_readme_api.py`, which fails if a documented
 not mention yet.
 
 Run `make check-api` from `contracts/sorobanlard/` to run the same check locally.
+
+### WASM size budget
+
+The `wasm-build` CI job builds an optimized WASM artifact with
+`make optimize` and enforces a **256 KiB (262,144 byte) size limit**.
+If the optimized artifact exceeds that limit, the job fails with:
+
+```
+ERROR: sorobanlard.optimized.wasm exceeds 256 KiB limit
+```
+
+To check the size locally before pushing:
+
+```sh
+# From contracts/sorobanlard/
+make optimize
+stat -c%s target/wasm32v1-none/release/sorobanlard.optimized.wasm
+```
+
+The limit is enforced by the `Check optimized WASM size` step in
+`.github/workflows/ci.yml`. When adding significant new functionality,
+verify the optimized size stays under budget before opening a PR. If a
+PR genuinely needs more space, update the limit in the workflow and
+explain the increase in the PR description.
+
+### Weekly latest `soroban-sdk` check
+
+In addition to the per-push CI workflow, a scheduled workflow
+([`.github/workflows/soroban-sdk-latest.yml`](.github/workflows/soroban-sdk-latest.yml))
+runs weekly (and can be triggered manually via `workflow_dispatch`). It updates
+`soroban-sdk` to the latest published release and runs the build and test
+suite, so SDK breakage is caught early instead of at the next dependency bump.
+
+To reproduce the check locally on a clean clone:
+
+```sh
+# From the repository root
+cargo update -p soroban-sdk
+cargo test --workspace
+cargo clippy --all-targets -- -D warnings
+```
+
+If the job fails, open an issue (or a fix PR) describing the failing command
+and the `soroban-sdk` version that was resolved. Do not commit the updated
+`Cargo.lock` from this check unless the upgrade is intended.
+
+## Debugging: dumping contract state
+
+`scripts/dump_state.sh` prints a human-readable snapshot of the contract's
+configuration, admin list, and approved tokens. It is useful when debugging
+deployments or reproducing issues locally, and it is also runnable in CI.
+
+Usage:
+
+```sh
+# From the repository root
+bash scripts/dump_state.sh
+```
+
+The script reads the contract ID and network settings from the environment
+(see `contracts/sorobanlard/.env.example`), then queries the contract for:
+
+- **Config** — the current contract configuration values.
+- **Admins** — the addresses holding admin privileges.
+- **Approved tokens** — the tokens currently approved by the contract.
+
+Output is written to stdout; redirect it to a file to attach it to an issue:
+
+```sh
+bash scripts/dump_state.sh > state-dump.txt
+```
+
+The script requires the Soroban CLI (`soroban`) on `PATH` and a configured
+network/RPC endpoint. It performs read-only calls and does not require signing
+keys.
 
 ## Dependency advisories
 
