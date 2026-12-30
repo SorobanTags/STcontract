@@ -43,6 +43,7 @@ All functions are in [`contracts/sorobanlard/src/lib.rs`](contracts/sorobanlard/
 ### 1.4 Emergency sweep — `withdraw_tokens`
 - [x] Both admins together can sweep **any** amount of any token held by the contract, including unwithdrawn `InstructorEarnings` and open arbitration fees. Decide whether to subtract outstanding obligations before a sweep, or document it as an emergency-only power. — #230
   - **Finding (#231, High):** `withdraw_tokens` does not subtract outstanding obligations and can break the solvency invariant (`INV-10`). The invariant now detects the breach on the next fund-moving call, but the sweep itself is still unbounded. Follow-up: cap sweeps at `balance - total_owed_earnings - open_arbitration_fees`, or document as an accepted emergency-only risk (#230).
+- [ ] Both admins together can sweep only the balance above outstanding `InstructorEarnings` (#189). Open arbitration fees are **not** subtracted; decide whether they should be. — #230
 - [ ] Zero or negative amounts are rejected before the token is called (#236). The same admin signing twice is rejected. — INV-08
 - [x] `withdraw_tokens` performs no state write after the token transfer, so a re-entrant token cannot re-enter the sweep. — #228 (reviewed; see §4.3)
 

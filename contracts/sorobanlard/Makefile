@@ -37,11 +37,18 @@ MAX_COURSES_PER_INSTRUCTOR ?= 50
 REFUND_WINDOW_LEDGERS ?= 17280
 REVOCATION_CHALLENGE_PERIOD ?= 17280
 
-.PHONY: test build optimize deploy-testnet setup-testnet clean fmt check check-api verify-revoked fuzz
+.PHONY: test build optimize deploy-testnet setup-testnet clean fmt check check-api verify-revoked fuzz benchmark-check
 
 # Run the contract's Rust test suite via `cargo test`.
 test:
 	cargo test
+
+# Run benchmarks and check for regressions against baselines.
+# This requires test output to be captured and analyzed.
+benchmark-check:
+	cargo test --workspace -- --nocapture benchmark_list_courses benchmark_bulk_revoke > /tmp/benchmark_output.txt 2>&1; \
+	python3 $(CURDIR)/../../scripts/benchmark_checker.py /tmp/benchmark_output.txt \
+		$(CURDIR)/test_snapshots/benchmarks_baseline.json
 
 # Compile the contract to wasm using `stellar contract build`,
 # producing $(WASM_PATH).

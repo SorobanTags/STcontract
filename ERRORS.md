@@ -22,7 +22,9 @@ and update the backend mapping in the same PR.
 | Unauthorized caller (missing/invalid admin or instructor signature) (`unauthorized`, `unauthorized: requires both admin signatures`, `unauthorized: {} - caller is not admin`) | You are not allowed to perform this action. | `403` `FORBIDDEN` |
 | `invalid instructor signature` (instructor signature missing or mismatched during certificate issuance) | You are not allowed to issue this certificate; the instructor signature could not be verified. No certificate record is created and no `certificate_issued` event is emitted. | `403` `FORBIDDEN` |
 | `student is blocked` / `student is blocked and cannot proceed` / `student is blocked and cannot receive certificates` / `student is blocked and cannot request refunds` | Your account has been blocked by the platform; you cannot enroll, complete, or receive certificates. | `403` `STUDENT_BLOCKED` |
-| `instructor is frozen` | The instructor's account is frozen; this operation cannot proceed. | `403` `INSTRUCTOR_FROZEN` |
+| `instructor is frozen` | This instructor account has been frozen by the platform; the action is unavailable until it is unfrozen. | `403` `INSTRUCTOR_FROZEN` |
+| `address is already an approver` | This address already has approver authority. | `409` `APPROVER_EXISTS` |
+| `maximum number of approvers reached` | The platform already has the maximum of 10 approvers; remove one before adding another. | `409` `APPROVER_LIMIT_REACHED` |
 | `admin cannot enroll in courses` | Admin accounts cannot enroll as students. | `403` `FORBIDDEN` |
 | `admin cannot join waitlist` | Admin accounts cannot join course waitlists. | `403` `FORBIDDEN` |
 | `instructor cannot enroll in own course` | An instructor cannot enroll in a course they own. | `409` `FORBIDDEN` |
@@ -63,7 +65,7 @@ and update the backend mapping in the same PR.
 | `invalid token: balance() call failed` | This token does not implement the expected SAC interface, so it cannot be accepted. | `400` `INVALID_TOKEN` |
 | `invalid token: balance() returned a negative amount` | This token reported an invalid balance and cannot be accepted. | `400` `INVALID_TOKEN` |
 | Insufficient balance / transfer failure during enrollment | Payment could not be completed; no enrollment was created. | `402` `PAYMENT_FAILED` |
-| `already enrolled in this course` / Enrollment already exists | You are already enrolled in this course. | `409` `ALREADY_ENROLLED` |
+| Enrollment already exists / `already enrolled in this course` | You are already enrolled in this course. | `409` `ALREADY_ENROLLED` |
 | `duplicate course in batch` / `duplicate course in bundle` | The same course appears more than once in this request. | `400` `DUPLICATE_COURSE` |
 | `course list cannot be empty` | At least one course ID is required. | `400` `EMPTY_COURSE_LIST` |
 | `batch size N exceeds maximum allowed M` / `bundle size N exceeds maximum allowed M` | The batch or bundle contains more courses than the allowed maximum (50). | `400` `BATCH_TOO_LARGE` |
@@ -97,6 +99,7 @@ and update the backend mapping in the same PR.
 | `cannot issue certificate for refunded enrollment` | Certificates cannot be issued for enrollments that were refunded. | `409` `ENROLLMENT_REFUNDED` |
 | `course instructor reference mismatch` / `course instructor reference not found` | The instructor attached to this certificate does not match the course record. | `409` `INSTRUCTOR_MISMATCH` |
 | Certificate revoked / `certificate has no pending revocation to challenge` | This certificate has been revoked and is no longer valid. | `410` `CERTIFICATE_REVOKED` |
+| `certificate is already revoked` | This certificate has already been revoked; the original revocation details are kept. | `409` `CERTIFICATE_ALREADY_REVOKED` |
 | `revocation challenge period has expired` | The window to challenge this certificate revocation has closed. | `410` `CHALLENGE_EXPIRED` |
 | `only the certificate holder may challenge a revocation` | Only the student named on the certificate may challenge a revocation. | `403` `FORBIDDEN` |
 | `refund request already exists` | A refund request is already open for this enrollment. | `409` `REFUND_EXISTS` |
@@ -106,6 +109,7 @@ and update the backend mapping in the same PR.
 | `refund request pending for this dispute` | A refund request is already open; resolve it before escalating to arbitration. | `409` `REFUND_PENDING` |
 | Insufficient instructor earnings for refund / `insufficient instructor earnings for refund` | The refund cannot be processed because instructor funds are unavailable. | `409` `REFUND_UNAVAILABLE` |
 | `insufficient earnings balance` | The instructor does not have enough credited earnings to cover this withdrawal. | `409` `INSUFFICIENT_EARNINGS` |
+| `withdraw_tokens: amount exceeds recoverable balance` | The amount includes funds owed to instructors and cannot be recovered. | `409` `AMOUNT_NOT_RECOVERABLE` |
 | `batch withdrawal requires at least one token` | A batch withdrawal must include at least one token and amount. | `400` `EMPTY_BATCH_WITHDRAWAL` |
 | `duplicate token in batch withdrawal` | The same token was listed more than once in the batch withdrawal; list each token only once. | `400` `DUPLICATE_BATCH_TOKEN` |
 | `batch withdrawal amount must be positive` | Every amount in a batch withdrawal must be greater than zero. | `400` `INVALID_WITHDRAWAL_AMOUNT` |
@@ -113,8 +117,10 @@ and update the backend mapping in the same PR.
 | `arbitration case already open for this dispute` | An arbitration case is already open for this course and student. | `409` `ARBITRATION_ALREADY_OPEN` |
 | `arbitration case is not open` / `arbitration case has timed out; use claim_arbitration_timeout` | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
 | Arbitration already resolved / not open / `arbitration case not found` | This dispute is not open for resolution. | `409` `ARBITRATION_NOT_OPEN` |
+| `arbitration case already resolved for this dispute` | An admin has already ruled on this dispute; it cannot be escalated again. | `409` `ARBITRATION_ALREADY_RESOLVED` |
+| `enrollment already refunded` (escalating a refunded enrollment) | This enrollment was refunded, so there is nothing left to dispute. | `409` `ENROLLMENT_REFUNDED` |
 | `arbitration fee not configured` | The arbitration fee has not been set for this token. | `400` `ARBITRATION_FEE_NOT_SET` |
-| `arbitration timeout has not elapsed` | The arbitration timeout period has not yet expired. | `409` `ARBITRATION_TIMEOUT_PENDING` |
+| `arbitration timeout has not elapsed` | The admins still have time to rule on this dispute; the fee cannot be reclaimed yet. | `409` `ARBITRATION_TIMEOUT_ACTIVE` |
 | `arbitration case open for this dispute` | An open arbitration case must be resolved before this action is allowed. | `409` `ARBITRATION_ALREADY_OPEN` |
 | `address is already an approver` | This address already has approver authority. | `409` `ALREADY_APPROVER` |
 | `address is not an approver` | This address does not have approver authority. | `404` `NOT_APPROVER` |
@@ -147,6 +153,12 @@ and update the backend mapping in the same PR.
 | `invalid gift recipient` / recipient is the payer or the zero address | The enrollment cannot be gifted to this address; choose a different recipient. | `400` `INVALID_GIFT_RECIPIENT` |
 | `gift recipient already enrolled` | The recipient is already enrolled in this course, so the gift cannot be delivered. | `409` `ALREADY_ENROLLED` |
 | `gift amount mismatch` / insufficient payment for gift | The payment provided does not cover the course price for the gifted enrollment. | `402` `PAYMENT_FAILED` |
+| `platform has reached maximum total enrollment capacity` | The platform is full; no new enrollments are accepted until a seat is released or the cap is raised. | `500` `CONTRACT_ERROR` |
+| `fee percentage cannot exceed 100` | The requested default fee exceeds the documented maximum (100 basis points). | `400` `INVALID_FEE` |
+
+| `enrollment cooldown active` (student re-enrolling in a course within the configured cooldown window after a refund) | You recently refunded this course and must wait before enrolling again. | `429` `ENROLLMENT_COOLDOWN_ACTIVE` |
+| `course is at max capacity` (enrollment attempted when the course has reached its configured capacity limit) | This course is full and is no longer accepting enrollments. | `409` `COURSE_AT_CAPACITY` |
+
 | Any other unexpected panic | Something went wrong processing your request. | `500` `CONTRACT_ERROR` |
 
 ## Approved-token validation
@@ -176,6 +188,22 @@ contains the instructor address and the list of `(token, amount)` pairs that
 were withdrawn, in the order they were supplied. The per-token `withdrawn`
 event is not emitted for batch withdrawals.
 
+## Enrollment cooldown after refund
+
+When a refund is processed for an enrollment, the contract may record a
+cooldown for that student and course. If the student attempts to enroll in the
+same course again before the cooldown window has elapsed, the contract panics
+with `enrollment cooldown active`. No payment is taken and no enrollment is
+created. Callers should treat this as `429 ENROLLMENT_COOLDOWN_ACTIVE` and
+surface the end-user meaning from the table.
+
+## Course capacity
+
+When a course has a configured maximum capacity and that capacity has been
+reached, further enrollment attempts panic with `course is at max capacity`.
+No payment is taken and no enrollment is created. Callers should treat this as
+`409 COURSE_AT_CAPACITY` and surface the end-user meaning from the table.
+
 ## Backend mapping convention
 
 The NestJS API wraps every contract invocation. When the simulated transaction
@@ -195,3 +223,5 @@ mapping in sync.
       panic conditions above and add regression tests covering each failure.
 - [ ] If this PR adds or changes a batch withdrawal condition or event, update
       the "Batch withdrawal" section and its regression tests.
+- [ ] If this PR adds or changes enrollment cooldown or course capacity
+      behavior, update the corresponding sections and their regression tests.
